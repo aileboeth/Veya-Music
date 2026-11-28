@@ -25,7 +25,7 @@ export interface HttpResponse {
   status: number
   statusText: string
   url: string
-  headers: Record<string, string>
+  headers: Record<string, string | string[]>
   /** 响应内容（base64） */
   body: string
 }
@@ -73,12 +73,20 @@ export const nativeFetch = async(url: string, init: any = {}): Promise<any> => {
     }, { once: true })
   })]) : req)
   const bytes = Buffer.from(r.body ?? '', 'base64')
+  const respHeaders = new Headers()
+  for (const [k, v] of Object.entries(r.headers ?? {})) {
+    if (Array.isArray(v)) {
+      for (const item of v) respHeaders.append(k, String(item))
+    } else if (v != null) {
+      respHeaders.append(k, String(v))
+    }
+  }
   return {
     ok: r.status >= 200 && r.status < 300,
     status: r.status,
     statusText: r.statusText,
     url: r.url,
-    headers: new Headers(r.headers),
+    headers: respHeaders,
     text: async() => bytes.toString('utf8'),
     json: async() => JSON.parse(bytes.toString('utf8')),
     arrayBuffer: async() => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),

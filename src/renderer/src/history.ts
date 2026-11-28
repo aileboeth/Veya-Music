@@ -4,9 +4,12 @@ import { api, on } from './api'
 
 export const searchHistory = ref<string[]>([])
 let ver = 0
+let reloadSeq = 0
 
 const reload = async() => {
-  const r = await api<{ value: string[], v: number }>('data.loadV', 'searchHistory', [])
+  const seq = ++reloadSeq
+  const r = await api<{ value: string[], v: number }>('data.loadV', 'searchHistory', []).catch(() => null)
+  if (!r || seq != reloadSeq || r.v < ver) return
   searchHistory.value = Array.isArray(r.value) ? r.value : []
   ver = r.v
 }

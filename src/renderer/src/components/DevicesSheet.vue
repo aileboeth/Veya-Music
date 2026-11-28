@@ -3,7 +3,7 @@
 import { computed } from 'vue'
 import { player } from '../player'
 import { inviteTogether, leaveTogether, pullFrom, pushPlayback, pushSong, remote } from '../remote'
-import { otherDevices, platformName, sync, timeAgo } from '../sync'
+import { npOf, otherDevices, platformName, sync, timeAgo } from '../sync'
 import { go, sheet } from '../ui'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
@@ -42,15 +42,15 @@ const openSync = () => {
           <b class="ellipsis">{{ d.name || platformName(d.platform) }}</b>
           <small class="dim">{{ d.online ? '在线' : `离线 · ${timeAgo(d.lastSeen)}` }}</small>
         </div>
-        <div v-if="d.online && d.np?.song" class="np" @click="run(() => pullFrom(d.id))">
-          <Cover :src="d.np.song.img" :text="d.np.song.name" :size="42" :radius="9" />
+        <div v-if="d.online && npOf(d)?.song" class="np" @click="run(() => pullFrom(d.id))">
+          <Cover :src="npOf(d).song.img" :text="npOf(d).song.name" :size="42" :radius="9" />
           <div class="flex1">
-            <div class="ellipsis">{{ d.np.song.name }} <span class="dim">- {{ d.np.song.singer }}</span></div>
-            <small class="dim">{{ d.np.playing ? '正在播放' : '已暂停' }}</small>
+            <div class="ellipsis">{{ npOf(d).song.name }} <span class="dim">- {{ npOf(d).song.singer }}</span></div>
+            <small class="dim">{{ npOf(d).playing ? '正在播放' : '已暂停' }}</small>
           </div>
         </div>
         <div v-if="d.online" class="acts">
-          <button :disabled="!d.np?.song || remote.pulling == d.id" @click="run(() => pullFrom(d.id))"><Icon name="arrow-down" :size="17" />{{ remote.pulling == d.id ? '接力中…' : '在这里接着听' }}</button>
+          <button :disabled="!npOf(d)?.song || remote.pulling == d.id" @click="run(() => pullFrom(d.id))"><Icon name="arrow-down" :size="17" />{{ remote.pulling == d.id ? '接力中…' : '在这里接着听' }}</button>
           <button :disabled="!player.song" @click="run(() => pushPlayback(d.id))"><Icon name="cast" :size="17" />接力到这台</button>
           <button :disabled="!player.song" @click="run(() => pushSong(d.id, player.song!, 'next'))"><Icon name="playnext" :size="17" />推到下一首</button>
           <button :disabled="!player.song" @click="run(() => inviteTogether(d.id))"><Icon name="together" :size="17" />一起听</button>

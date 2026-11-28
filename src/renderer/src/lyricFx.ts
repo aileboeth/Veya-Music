@@ -28,29 +28,59 @@ const parseLrc = (text: string) => {
 /** 逐字歌词的一行：<开始毫秒,持续毫秒>字<…>字 */
 const parseWords = (raw: string) => {
   const words: LyricWord[] = []
-  const rxp = /<(\d+),(\d+)(?:,-?\d+)?>([^<]*)/g
+  const rxp = /<(-?\d+),(-?\d+)(?:,-?\d+)?>([^<]*)/g
   let m: RegExpExecArray | null
-  while ((m = rxp.exec(raw))) if (m[3]) words.push({ t: parseInt(m[1]) / 1000, d: Math.max(0.05, parseInt(m[2]) / 1000), s: m[3] })
+  while ((m = rxp.exec(raw))) {
+    if (m[3]) words.push({ t: Math.max(0, parseInt(m[1]) / 1000), d: Math.max(0.05, parseInt(m[2]) / 1000), s: m[3] })
+  }
   return words
 }
 
 const norm = (s: string) => s.replace(/\s+/g, '')
 
-export const buildLyric = (data: { lyric: string, tlyric?: string, lxlyric?: string }): LyricLine[] => {
-  const lines = parseLrc(data.lyric).filter(l => l.text)
-  const trans = new Map<string, string>()
-  for (const l of parseLrc(data.tlyric ?? '')) if (l.text) trans.set(l.time.toFixed(1), l.text)
-  const words = new Map<string, LyricWord[]>()
-  for (const l of parseLrc(data.lxlyric ?? '')) {
-    const w = parseWords(l.raw)
-    if (w.length) words.set(l.time.toFixed(1), w)
+const findNearest = <T extends { time: number }>(list: T[], time: number, maxDiff = 0.15, match?: (item: T) => boolean): T | undefined => {
+  if (!list.length) return undefined
+  let lo = 0
+  let hi = list.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (list[mid].time < time) lo = mid + 1
+    else hi = mid - 1
   }
+  let best: T | undefined
+  let bestDiff = maxDiff + 1e-6
+  for (let i = Math.max(0, lo - 2); i <= Math.min(list.length - 1, lo + 2); i++) {
+    const item = list[i]
+    const diff = Math.abs(item.time - time)
+    if (diff > maxDiff || diff >= bestDiff) continue
+    if (match && !match(item)) continue
+    best = item
+    bestDiff = diff
+  }
+  return best
+}
+
+export const buildLyric = (data: { lyric: string, tlyric?: string, lxlyric?: string }): LyricLine[] => {
+  const rawLines = parseLrc(data.lyric).filter(l => l.text)
+  const lines: Array<{ time: number, text: string, raw: string, inlineTrans?: string }> = []
+  for (const l of rawLines) {
+    const prev = lines[lines.length - 1]
+    if (prev && Math.abs(l.time - prev.time) < 0.005) {
+      // 同时间戳双语歌词：保留首行主词，把第二行当作备用翻译，避免二分跳过首行或把时长压成 0.3s
+      if (!prev.inlineTrans && l.text != prev.text) prev.inlineTrans = l.text
+      continue
+    }
+    lines.push({ ...l })
+  }
+  const transLines = parseLrc(data.tlyric ?? '').filter(l => l.text)
+  const wordLines = parseLrc(data.lxlyric ?? '')
+    .map(l => ({ time: l.time, words: parseWords(l.raw) }))
+    .filter(l => l.words.length > 0)
   return lines.map((l, i) => {
     const gap = (lines[i + 1]?.time ?? l.time + 10) - l.time
-    const t = trans.get(l.time.toFixed(1))
-    let w = words.get(l.time.toFixed(1))
-    // 逐字内容和这一句对不上（不同版本的歌词）就不用
-    if (w && norm(w.map(x => x.s).join('')) != norm(l.text)) w = undefined
+    const t = findNearest(transLines, l.time)?.text ?? l.inlineTrans
+    const key = norm(l.text)
+    const w = findNearest(wordLines, l.time, 0.15, item => norm(item.words.map(x => x.s).join('')) == key)?.words
     const sung = w ? w[w.length - 1].t + w[w.length - 1].d : Math.min(Math.max(2.5, Array.from(l.text).length * 0.4), 10)
     const line: LyricLine = { time: l.time, text: l.text, dur: Math.max(0.3, Math.min(sung, gap)) }
     if (t && t != l.text) line.trans = t

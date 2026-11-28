@@ -18,24 +18,47 @@ const props = defineProps<{ params: Record<string, any> }>()
 
 // 从别处跳过来设置同步（「我的」页、设备面板）：滚到同步那一节
 const scrollToSync = () => void nextTick(() => document.querySelector('.sync-section')?.scrollIntoView({ block: 'start' }))
-watch(() => props.params._sync, v => { if (v) scrollToSync() })
-onMounted(() => { if (props.params._sync) setTimeout(scrollToSync, 300) })
-onActivated(() => { if (props.params._sync) scrollToSync() })
+const consumeSync = () => {
+  if (!props.params._sync) return
+  delete props.params._sync
+  scrollToSync()
+}
+watch(() => props.params._sync, v => { if (v) consumeSync() })
+onMounted(() => {
+  if (props.params._sync) {
+    delete props.params._sync
+    setTimeout(scrollToSync, 300)
+  }
+})
+onActivated(consumeSync)
 
 // ---------- 音源 ----------
 const sources = ref<any[]>([])
 let off: (() => void) | null = null
 const appInfo = ref<any>({})
 const lxExists = ref(false)
+let unmounted = false
 onMounted(async() => {
-  sources.value = await api('source.list')
   off = on('sources:changed', (list: any[]) => { sources.value = list })
-  Object.assign(speed, await api('source.speedState'))
   offSpeed = on('sources:speed', (s: any) => { Object.assign(speed, s) })
-  appInfo.value = await api('app.info')
-  lxExists.value = await api('lx.exists')
+  const [srcList, spd, info, lx] = await Promise.all([
+    api<any[]>('source.list').catch(() => null),
+    api<any>('source.speedState').catch(() => null),
+    api<any>('app.info').catch(() => null),
+    api<boolean>('lx.exists').catch(() => false),
+  ])
+  if (unmounted) return
+  if (srcList) sources.value = srcList
+  if (spd) Object.assign(speed, spd)
+  if (info) appInfo.value = info
+  lxExists.value = !!lx
 })
-onBeforeUnmount(() => { off?.(); offSpeed?.() })
+onBeforeUnmount(() => {
+  unmounted = true
+  off?.()
+  offSpeed?.()
+  clearTimeout(lyricTimer)
+})
 
 const importResult = (r: { ok: string[], failed: string[] }) => {
   if (r.ok.length) toast(`已导入 ${r.ok.length} 个音源`, 'success')
@@ -142,6 +165,10 @@ const speedTime = () => speed.t ? new Date(speed.t).toLocaleString('zh-CN', { mo
 // ---------- 网络 ----------
 const proxyHost = ref(settings.proxy.host)
 const proxyPort = ref(String(settings.proxy.port))
+watch(() => [settings.proxy.host, settings.proxy.port] as const, ([host, port]) => {
+  proxyHost.value = host
+  proxyPort.value = String(port)
+})
 const proxyDirty = () => proxyHost.value.trim() != settings.proxy.host || Number(proxyPort.value) != settings.proxy.port
 const applyProxyAddr = () => {
   const port = Math.floor(Number(proxyPort.value))
@@ -183,8 +210,49 @@ const clearStats = async() => {
   await api('stats.clear')
   toast('听歌记录已清除')
 }
-const setLyric = (patch: Record<string, any>) => void api('lyric.setConf', patch)
-const placeLyric = (where: string) => void api('lyric.place', where)
+const setLyric = (patch: Record<string, any>) => void api('lyric.setConf', patch).catch(() => {})
+const dragTextAlpha = ref<number | null>(null)
+const dragBgAlpha = ref<number | null>(null)
+let lyricTimer: any = null
+let pendingLyricPatch: Record<string, any> = {}
+const setLyricDebounced = (patch: Record<string, any>) => {
+  Object.assign(pendingLyricPatch, patch)
+  if (lyricTimer) return
+  lyricTimer = setTimeout(() => {
+    lyricTimer = null
+    const p = pendingLyricPatch
+    pendingLyricPatch = {}
+    setLyric(p)
+  }, 100)
+}
+const flushLyric = (patch: Record<string, any>) => {
+  clearTimeout(lyricTimer)
+  lyricTimer = null
+  const p = { ...pendingLyricPatch, ...patch }
+  pendingLyricPatch = {}
+  setLyric(p)
+}
+const onTextAlphaInput = (v: number) => {
+  const val = Math.round((0.2 + v) * 100) / 100
+  dragTextAlpha.value = val
+  setLyricDebounced({ textAlpha: val })
+}
+const onTextAlphaChange = (v: number) => {
+  const val = Math.round((0.2 + v) * 100) / 100
+  dragTextAlpha.value = null
+  flushLyric({ textAlpha: val })
+}
+const onBgAlphaInput = (v: number) => {
+  const val = Math.round(v * 100) / 100
+  dragBgAlpha.value = val
+  setLyricDebounced({ bgAlpha: val })
+}
+const onBgAlphaChange = (v: number) => {
+  const val = Math.round(v * 100) / 100
+  dragBgAlpha.value = null
+  flushLyric({ bgAlpha: val })
+}
+const placeLyric = (where: string) => void api('lyric.place', where).catch(() => {})
 </script>
 
 <template>
@@ -257,7 +325,7 @@ const placeLyric = (where: string) => void api('lyric.place', where)
         <button class="switch" :class="{ on: settings.showTranslation }" @click="settings.showTranslation = !settings.showTranslation" />
       </div>
       <div class="item">
-        <div><b>定时关闭</b><span>{{ sleepState.until || sleepState.waitingSong ? `已开启，还剩 ${sleepLeft()}` : '到时间自动暂停，可以选择把当前这首放完再停' }}</span></div>
+        <div><b>定时关闭</b><span>{{ sleepState.waitingSong ? '已开启，放完当前这首后停止' : sleepState.until ? `已开启，还剩 ${sleepLeft()}` : '到时间自动暂停，可以选择把当前这首放完再停' }}</span></div>
         <button class="btn small" @click="openSheet('sleep')"><Icon name="timer" :size="15" />设置</button>
       </div>
     </section>
@@ -341,15 +409,15 @@ const placeLyric = (where: string) => void api('lyric.place', where)
       <div class="item">
         <div><b>文字透明度</b><span>调低一点，歌词就不那么挡后面的内容</span></div>
         <div class="row gap8 slider-row">
-          <Slider class="set-slider" :value="(settings.desktopLyric.textAlpha ?? 1) - 0.2" :max="0.8" @input="setLyric({ textAlpha: Math.round((0.2 + $event) * 100) / 100 })" @change="setLyric({ textAlpha: Math.round((0.2 + $event) * 100) / 100 })" />
-          <span class="num pct">{{ Math.round((settings.desktopLyric.textAlpha ?? 1) * 100) }}%</span>
+          <Slider class="set-slider" :value="(dragTextAlpha ?? settings.desktopLyric.textAlpha ?? 1) - 0.2" :max="0.8" @input="onTextAlphaInput" @change="onTextAlphaChange" @cancel="dragTextAlpha = null" />
+          <span class="num pct">{{ Math.round((dragTextAlpha ?? settings.desktopLyric.textAlpha ?? 1) * 100) }}%</span>
         </div>
       </div>
       <div class="item">
         <div><b>底板</b><span>歌词下面垫一条半透明深色底，浅色背景上也看得清；拉到最左就是没有底板</span></div>
         <div class="row gap8 slider-row">
-          <Slider class="set-slider" :value="settings.desktopLyric.bgAlpha ?? 0" :max="0.85" @input="setLyric({ bgAlpha: Math.round($event * 100) / 100 })" @change="setLyric({ bgAlpha: Math.round($event * 100) / 100 })" />
-          <span class="num pct">{{ (settings.desktopLyric.bgAlpha ?? 0) > 0.01 ? Math.round((settings.desktopLyric.bgAlpha ?? 0) / 0.85 * 100) + '%' : '无' }}</span>
+          <Slider class="set-slider" :value="dragBgAlpha ?? settings.desktopLyric.bgAlpha ?? 0" :max="0.85" @input="onBgAlphaInput" @change="onBgAlphaChange" @cancel="dragBgAlpha = null" />
+          <span class="num pct">{{ (dragBgAlpha ?? settings.desktopLyric.bgAlpha ?? 0) > 0.01 ? Math.round((dragBgAlpha ?? settings.desktopLyric.bgAlpha ?? 0) / 0.85 * 100) + '%' : '无' }}</span>
         </div>
       </div>
       <div class="item">

@@ -30,6 +30,7 @@ export const player = reactive({
   showNowPlaying: false,
   showQueue: false,
   lyricWindow: false,
+  suppressAutoContinue: false,
 })
 
 // 手机版：原生播放器（后台、锁屏、通知栏都能控制），接口和 audio 元素一样
@@ -54,6 +55,8 @@ const ensureAnalyser = () => {
     src.connect(analyser)
     analyser.connect(actx.destination)
   } catch {
+    if (actx) void actx.close().catch(() => {})
+    actx = null
     analyserFailed = true
     analyser = null
   }
@@ -71,6 +74,11 @@ audio.addEventListener('play', () => { if (actx?.state == 'suspended') void actx
 // 自动化巡检用：当前频谱的总能量（-1 = 读不到）
 ;(window as any).__veyaSpectrum = () => { const a = new Uint8Array(256); return readSpectrum(a) ? a.reduce((n, v) => n + v, 0) : -1 }
 let token = 0
+let lyricToken = 0
+let queueVer = 0
+let extendPromise: Promise<boolean> | null = null
+let extendVer = 0
+let personalRadioReq = 0
 let failCount = 0
 let errorRetries = 0
 let started = false
@@ -81,6 +89,14 @@ let mismatchScripts: string[] = []
 let mismatchFallback: any = null
 let wantPlay = true
 const shuffleHistory: number[] = []
+const stopListeners = new Set<() => void>()
+export const onStop = (fn: () => void) => { stopListeners.add(fn) }
+
+const clearAudioSrc = () => {
+  audio.pause()
+  audio.removeAttribute('src')
+  ;(audio as any).load?.()
+}
 
 const parseInterval = (interval: string | undefined) => {
   if (!interval) return 0
@@ -88,23 +104,26 @@ const parseInterval = (interval: string | undefined) => {
 }
 
 // ---------------- 歌词 ----------------
-const loadLyric = async(song: Song, tk: number) => {
+const loadLyric = async(song: Song, ltk: number) => {
   player.lyric = []
   player.lyricIndex = -1
   player.lyricState = 'loading'
+  if (isAndroid) void api('lyric.lines', []).catch(() => {})
   try {
     const data = await api('music.lyric', song)
-    if (tk != token) return
+    if (ltk != lyricToken) return
     player.lyric = markRaw(buildLyric(data))
     player.lyricState = player.lyric.length ? '' : 'none'
+    updateLyricIndex(false)
     if (isAndroid) sendLinesToNative()
   } catch {
-    if (tk == token) player.lyricState = 'none'
+    if (ltk != lyricToken) return
+    player.lyricState = 'none'
   }
   pushDesktopLyric()
 }
 
-const updateLyricIndex = () => {
+const updateLyricIndex = (push = true) => {
   const lines = player.lyric
   if (!lines.length) return
   const t = player.time + 0.2
@@ -115,9 +134,10 @@ const updateLyricIndex = () => {
     const mid = (lo + hi) >> 1
     if (lines[mid].time <= t) { idx = mid; lo = mid + 1 } else hi = mid - 1
   }
+  while (idx > 0 && lines[idx - 1].time == lines[idx].time) idx--
   if (idx != player.lyricIndex) {
     player.lyricIndex = idx
-    pushDesktopLyric()
+    if (push) pushDesktopLyric()
   }
 }
 
@@ -180,12 +200,12 @@ const loadSong = async(song: Song, autoplay = true, startAt = 0, refresh = false
     listened = 0
     errorRetries = 0
   }
-  audio.pause()
-  audio.removeAttribute('src')
-  if (!refresh) void loadLyric(song, tk)
+  clearAudioSrc()
+  if (!refresh) void loadLyric(song, ++lyricToken)
+  else if (isAndroid && player.lyric.length) sendLinesToNative()
   if (!song.img) {
     void api<string>('music.pic', song).then(url => {
-      if (tk == token && url) {
+      if (player.song?.id == song.id && url) {
         song.img = url
         player.cover = url
         updateMediaSession()
@@ -194,6 +214,7 @@ const loadSong = async(song: Song, autoplay = true, startAt = 0, refresh = false
   }
   updateMediaSession()
   syncState()
+  let srcSet = false
   try {
     let info: any
     try {
@@ -207,15 +228,22 @@ const loadSong = async(song: Song, autoplay = true, startAt = 0, refresh = false
     if (tk != token) return
     player.info = info
     audio.src = info.url
+    srcSet = true
     if (startAt > 0) audio.currentTime = startAt
-    if (autoplay) {
+    if (wantPlay) {
       await audio.play()
+      if (tk != token) return
       if (info.switched) toast(`已自动换源：${info.song.name}（${info.scriptName}）`)
     } else player.loading = false
   } catch (err: any) {
     if (tk != token) return
     if (err?.name == 'AbortError') return
-    onPlayFail(err?.message ?? String(err), autoplay)
+    if (srcSet && (audio.error || err?.name == 'NotSupportedError')) {
+      handleMediaError(err?.message || '音频加载失败')
+      return
+    }
+    token++
+    onPlayFail(err?.message ?? String(err), wantPlay)
   }
 }
 
@@ -235,6 +263,25 @@ const onPlayFail = (message: string, autoNext = true) => {
   setTimeout(() => { if (tk == token) void next(true, true) }, 1200)
 }
 
+const handleMediaError = (message = '音频加载失败') => {
+  if (!audio.src || !player.song) return
+  // 链接过期或这个音源给的文件放不了：换别的音源重新取链接，最多换 3 次
+  if (errorRetries < 3) {
+    errorRetries++
+    const info: any = player.info
+    const song = player.song
+    if (info?.scriptId) {
+      void api('music.playFail', info.song ?? song, info.scriptId).catch(() => {})
+      mismatchScripts.push(`${info.scriptId}|${(info.song ?? song).id}`)
+    }
+    void loadSong(song, wantPlay, player.time > 3 ? player.time : 0, true, true)
+    return
+  }
+  token++
+  clearAudioSrc()
+  onPlayFail(message, wantPlay)
+}
+
 audio.addEventListener('playing', () => {
   player.playing = true
   player.loading = false
@@ -243,7 +290,7 @@ audio.addEventListener('playing', () => {
   if (!started && player.song) {
     started = true
     void api('stats.record', player.song, 'play', player.source?.type)
-    if (nativeAudio) void prefetchNext()
+    if (nativeAudio) void prefetchNext(true)
   }
   syncState()
 })
@@ -252,11 +299,11 @@ audio.addEventListener('pause', () => {
   syncState()
 })
 audio.addEventListener('waiting', () => { if (player.playing) player.loading = true })
-audio.addEventListener('canplay', () => { player.loading = false })
+audio.addEventListener('canplay', () => { if (audio.src) player.loading = false })
 audio.addEventListener('loadedmetadata', () => {
   const info: any = player.info
   const song = player.song
-  if (!info || !song || info.unverified || !Number.isFinite(audio.duration)) return
+  if (!audio.src || !info || !song || info.unverified || !Number.isFinite(audio.duration)) return
   const expected = parseInterval(info.song?.interval ?? song.interval)
   if (expected < 30 || Math.abs(audio.duration - expected) <= Math.max(10, expected * 0.06)) return
   void api('music.mismatch', info.song ?? song, info.scriptId).catch(() => {})
@@ -266,7 +313,7 @@ audio.addEventListener('loadedmetadata', () => {
   void loadSong(song, wantPlay, 0, true, true)
 })
 audio.addEventListener('durationchange', () => {
-  if (Number.isFinite(audio.duration) && audio.duration > 0) player.duration = audio.duration
+  if (audio.src && Number.isFinite(audio.duration) && audio.duration > 0) player.duration = audio.duration
 })
 audio.addEventListener('timeupdate', () => {
   const t = audio.currentTime
@@ -294,27 +341,14 @@ audio.addEventListener('ended', () => {
   }
   void next(true)
 })
-audio.addEventListener('error', () => {
-  if (!audio.src || !player.song) return
-  // 链接过期或这个音源给的文件放不了：换别的音源重新取链接，最多换 3 次
-  if (errorRetries < 3) {
-    errorRetries++
-    const info: any = player.info
-    const song = player.song
-    if (info?.scriptId) {
-      void api('music.playFail', info.song ?? song, info.scriptId).catch(() => {})
-      mismatchScripts.push(`${info.scriptId}|${(info.song ?? song).id}`)
-    }
-    void loadSong(song, true, player.time > 3 ? player.time : 0, true, true)
-    return
-  }
-  onPlayFail('音频加载失败')
-})
+audio.addEventListener('error', () => { handleMediaError('音频加载失败') })
 
 // ---------------- 手机版：预加载下一首 ----------------
 // 页面切到后台后定时器会被系统限速；提前把下一首的链接交给原生播放器，放完直接接上，不用等页面
 let prefetched: { index: number, song: Song, info: any } | null = null
+let lastPrefetched: { index: number, song: Song, info: any } | null = null
 let prefetchToken = 0
+let activePrefetchKey = ''
 const predictNextIndex = () => {
   const len = player.queue.length
   if (!len || settings.playMode == 'single') return -1
@@ -327,8 +361,11 @@ const predictNextIndex = () => {
   if (player.index + 1 < len) return player.index + 1
   return settings.playMode == 'loop' ? 0 : -1
 }
-const prefetchNext = async() => {
+const prefetchNext = async(force = false) => {
   if (!nativeAudio) return
+  const key = `${settings.playMode}|${settings.quality}|${player.queue.length}|${player.index}|${player.song?.id ?? ''}`
+  if (!force && key == activePrefetchKey) return
+  activePrefetchKey = key
   const tk = ++prefetchToken
   prefetched = null
   nativeAudio.setNext(null)
@@ -339,34 +376,49 @@ const prefetchNext = async() => {
     const info = await api('music.url', song, settings.quality, { allowSwitch: settings.autoSwitchSource })
     if (tk != prefetchToken || player.queue[index]?.id != song.id) return
     prefetched = { index, song, info }
+    lastPrefetched = prefetched
     nativeAudio.setNext({ url: info.url, id: song.id, meta: metaOf(song) })
   } catch {}
 }
-nativeAudio?.addEventListener('advanced', () => {
-  const pf = prefetched
+nativeAudio?.addEventListener('advanced', (ev: Event) => {
+  const detail = (ev as CustomEvent).detail
+  const url = detail?.url
+  let pf = prefetched
   prefetched = null
-  if (!pf) return
+  if (pf && url && pf.info?.url && pf.info.url != url) pf = null
+  if (!pf && lastPrefetched && (!url || lastPrefetched.info?.url == url)) pf = lastPrefetched
+  if (!pf) {
+    // 预加载刚被失效时原生已切走：把原生重新同步回当前歌曲，避免 UI 与音频脱节
+    if (player.song) void loadSong(player.song, true, 0)
+    else stop()
+    return
+  }
+  lastPrefetched = null
+  const liveIdx = player.queue.findIndex(s => s.id == pf!.song.id)
+  const nextIdx = liveIdx > -1 ? liveIdx : (player.queue[pf.index]?.id == pf.song.id ? pf.index : -1)
   settleStats(false, true)
   if (settings.playMode == 'shuffle' && player.index > -1) shuffleHistory.push(player.index)
   // 和 loadSong 一样更新状态，但不再请求链接、也不动播放器（原生层已经在放了）
-  const tk = ++token
+  token++
+  const ltk = ++lyricToken
   wantPlay = true
   mismatchScripts = []
   mismatchFallback = null
   listened = 0
   errorRetries = 0
-  player.index = pf.index
+  player.index = nextIdx
   player.song = pf.song
   player.info = pf.info
   player.time = 0
   player.duration = parseInterval(pf.song.interval)
   player.cover = pf.song.img ?? ''
-  void loadLyric(pf.song, tk)
+  void loadLyric(pf.song, ltk)
   if (!pf.song.img) {
-    void api<string>('music.pic', pf.song).then(url => {
-      if (tk == token && url) {
-        pf.song.img = url
-        player.cover = url
+    const song = pf.song
+    void api<string>('music.pic', song).then(picUrl => {
+      if (player.song?.id == song.id && picUrl) {
+        song.img = picUrl
+        player.cover = picUrl
         updateMediaSession()
       }
     }).catch(() => {})
@@ -376,10 +428,10 @@ nativeAudio?.addEventListener('advanced', () => {
   started = true
   void api('stats.record', pf.song, 'play', player.source?.type)
   syncState()
-  void prefetchNext()
+  void prefetchNext(true)
 })
 // 队列、播放模式变了：重新预加载
-watch(() => [settings.playMode, player.queue.length, player.index], () => { if (nativeAudio && started) void prefetchNext() })
+watch(() => [settings.playMode, settings.quality, player.queue.length, player.index], () => { if (nativeAudio && started) void prefetchNext() })
 
 const playIndex = (index: number, autoplay = true, startAt = 0) => {
   const song = player.queue[index]
@@ -392,6 +444,9 @@ const playIndex = (index: number, autoplay = true, startAt = 0) => {
 export const playList = (songs: Song[], index = 0, source: QueueSource | null = null, startAt = 0, autoplay = true) => {
   if (!songs.length) return
   settleStats(false)
+  queueVer++
+  extendPromise = null
+  player.extending = false
   player.queue = songs.map(s => markRaw(s))
   player.source = source
   player.radio = source?.type == 'radio'
@@ -413,6 +468,7 @@ export const playSong = (song: Song) => {
   const exist = player.queue.findIndex(s => s.id == song.id)
   if (exist > -1) return playQueueIndex(exist)
   settleStats(false)
+  shuffleHistory.length = 0
   player.queue.splice(player.index + 1, 0, markRaw(song))
   playIndex(player.index + 1)
 }
@@ -423,6 +479,7 @@ export const addNext = (songs: Song[]) => {
   const rest = player.queue.filter(s => !ids.has(s.id) || s.id == cur?.id)
   const curIdx = cur ? rest.findIndex(s => s.id == cur.id) : -1
   rest.splice(curIdx + 1, 0, ...songs.filter(s => s.id != cur?.id).map(s => markRaw(s)))
+  shuffleHistory.length = 0
   player.queue = rest
   player.index = curIdx
   if (!cur) playIndex(0)
@@ -457,9 +514,24 @@ export const clearQueue = () => {
 
 const stop = () => {
   token++
-  audio.pause()
-  audio.removeAttribute('src')
-  Object.assign(player, { index: -1, song: null, cover: '', playing: false, loading: false, time: 0, duration: 0, lyric: [], lyricIndex: -1, info: null, radio: false, source: null })
+  lyricToken++
+  queueVer++
+  extendPromise = null
+  player.extending = false
+  shuffleHistory.length = 0
+  wantPlay = false
+  stopAfterCurrent = null
+  for (const fn of stopListeners) fn()
+  if (nativeAudio) {
+    prefetchToken++
+    prefetched = null
+    lastPrefetched = null
+    activePrefetchKey = ''
+    nativeAudio.setNext(null)
+  }
+  clearAudioSrc()
+  Object.assign(player, { index: -1, song: null, cover: '', playing: false, loading: false, time: 0, duration: 0, lyric: [], lyricIndex: -1, lyricState: '', info: null, radio: false, source: null })
+  if (isAndroid) void api('lyric.lines', []).catch(() => {})
   syncState()
   pushDesktopLyric()
 }
@@ -470,14 +542,42 @@ export const toggle = () => {
     return
   }
   if (audio.src && !audio.error) {
-    if (audio.paused) void audio.play().catch(() => {})
-    else audio.pause()
-  } else void loadSong(player.song, true, player.time)
+    if (audio.paused) {
+      wantPlay = true
+      void audio.play().catch(() => {})
+    } else {
+      wantPlay = false
+      audio.pause()
+    }
+  } else if (player.loading) {
+    // 正在获取链接：按暂停/空格取消自动开播，而不是重新请求一遍
+    wantPlay = !wantPlay
+    if (!wantPlay) {
+      player.loading = false
+      syncState()
+    }
+  } else {
+    void loadSong(player.song, true, player.time)
+  }
 }
 
 /** 只暂停 / 只继续（设备联动用，不像 toggle 那样会反过来） */
-export const pause = () => { if (audio.src && !audio.paused) audio.pause() }
-export const resume = () => { if (!player.playing) toggle() }
+export const pause = () => {
+  wantPlay = false
+  if (audio.src && !audio.paused) audio.pause()
+  else if (player.loading) {
+    player.loading = false
+    syncState()
+  }
+}
+export const resume = () => {
+  if (player.playing) return
+  if (player.song && player.loading && !audio.src) {
+    wantPlay = true
+    return
+  }
+  toggle()
+}
 
 export const seek = (time: number) => {
   if (!player.song) return
@@ -491,21 +591,32 @@ export const seek = (time: number) => {
 }
 
 /** 用最近的几首歌作种子，追加相似歌曲 */
-const extendQueue = async() => {
-  if (player.extending) return false
+const extendQueue = async(): Promise<boolean> => {
+  if (extendPromise && extendVer == queueVer) return extendPromise
+  const qv = queueVer
+  extendVer = qv
   player.extending = true
-  try {
-    const seeds = player.queue.slice(Math.max(0, player.index - 2), player.index + 1)
-    const songs = await api<Song[]>('rec.radio', seeds.length ? seeds : player.queue.slice(-3), player.queue.map(s => s.id), 15)
-    if (!songs.length) return false
-    const ids = new Set(player.queue.map(s => s.id))
-    player.queue.push(...songs.filter(s => !ids.has(s.id)).map(s => markRaw(s)))
-    return true
-  } catch {
-    return false
-  } finally {
-    player.extending = false
-  }
+  const p = (async() => {
+    try {
+      const seeds = player.queue.slice(Math.max(0, player.index - 2), player.index + 1)
+      const songs = await api<Song[]>('rec.radio', seeds.length ? seeds : player.queue.slice(-3), player.queue.map(s => s.id), 15)
+      if (qv != queueVer || !songs.length) return false
+      const ids = new Set(player.queue.map(s => s.id))
+      const added = songs.filter(s => !ids.has(s.id)).map(s => markRaw(s))
+      if (!added.length) return false
+      player.queue.push(...added)
+      return true
+    } catch {
+      return false
+    } finally {
+      if (extendPromise === p) {
+        extendPromise = null
+        player.extending = false
+      }
+    }
+  })()
+  extendPromise = p
+  return p
 }
 
 export const next = async(auto = false, afterFail = false) => {
@@ -517,23 +628,25 @@ export const next = async(auto = false, afterFail = false) => {
   if (settings.playMode == 'shuffle' && len > 1) {
     let idx = player.index
     while (idx == player.index) idx = Math.floor(Math.random() * len)
-    shuffleHistory.push(player.index)
+    if (player.index > -1) shuffleHistory.push(player.index)
     if (shuffleHistory.length > 200) shuffleHistory.shift()
     return playIndex(idx)
   }
 
   let idx = player.index + 1
   if (idx >= len) {
-    const canExtend = player.radio || (settings.autoContinue && settings.playMode == 'order')
+    const canExtend = !player.suppressAutoContinue && (player.radio || (settings.autoContinue && settings.playMode == 'order'))
     if (canExtend) {
       const tk = token
+      const qv = queueVer
       player.loading = true
       const ok = await extendQueue()
-      if (tk != token) return
+      if (tk != token || qv != queueVer) return
       player.loading = false
-      if (ok) {
+      const nextIdx = player.index + 1
+      if (ok && nextIdx < player.queue.length) {
         if (!player.radio) toast('列表播放完了，已为你续播相似歌曲', 'success')
-        return playIndex(idx)
+        return playIndex(nextIdx)
       }
     }
     if (settings.playMode == 'order' && auto && !player.radio) {
@@ -546,7 +659,7 @@ export const next = async(auto = false, afterFail = false) => {
     idx = 0
   }
   playIndex(idx)
-  if (player.radio && len - idx <= 3) void extendQueue()
+  if (player.radio && player.queue.length - idx <= 3) void extendQueue()
 }
 
 export const prev = () => {
@@ -567,13 +680,22 @@ export const startRadio = async(seed: Song) => {
 
 /** 私人电台：从听歌记录里挑种子 */
 export const startPersonalRadio = async() => {
-  const recent = await api<Song[]>('stats.recent')
-  if (!recent.length) return toast('多听几首歌之后，私人电台才能了解你的口味')
-  const pool = recent.slice(0, 30).sort(() => Math.random() - 0.5).slice(0, 3)
-  toast('正在生成私人电台…')
-  const songs = await api<Song[]>('rec.radio', pool, [], 20)
-  if (!songs.length) return toast('暂时没有拿到推荐，稍后再试', 'error')
-  playList(songs, 0, { type: 'radio', name: '私人电台' })
+  const req = ++personalRadioReq
+  const tk = token
+  const qv = queueVer
+  try {
+    const recent = await api<Song[]>('stats.recent')
+    if (req != personalRadioReq || tk != token || qv != queueVer) return
+    if (!recent.length) return toast('多听几首歌之后，私人电台才能了解你的口味')
+    const pool = recent.slice(0, 30).sort(() => Math.random() - 0.5).slice(0, 3)
+    toast('正在生成私人电台…')
+    const songs = await api<Song[]>('rec.radio', pool, [], 20)
+    if (req != personalRadioReq || tk != token || qv != queueVer) return
+    if (!songs.length) return toast('暂时没有拿到推荐，稍后再试', 'error')
+    playList(songs, 0, { type: 'radio', name: '私人电台' })
+  } catch {
+    if (req == personalRadioReq) toast('暂时没有拿到推荐，稍后再试', 'error')
+  }
 }
 
 const modes = ['order', 'loop', 'shuffle', 'single'] as const
@@ -592,7 +714,7 @@ export const setQuality = (quality: string) => {
   if (settings.quality == quality) return
   settings.quality = quality
   toast(`音质已切换为 ${qualityName(quality)}`)
-  if (player.song) void loadSong(player.song, player.playing, player.time, true)
+  if (player.song) void loadSong(player.song, player.playing || (player.loading && wantPlay), player.time, true)
 }
 
 export const toggleDesktopLyric = () => void api('lyric.toggle')
@@ -648,20 +770,22 @@ export const initPlayer = async() => {
     player.time = saved.time ?? 0
     player.duration = parseInterval(song.interval)
     token++
-    void loadLyric(song, token)
+    void loadLyric(song, ++lyricToken)
   }
   watch(() => [player.queue.length, player.index, player.song?.id], saveQueue)
   setInterval(() => { if (player.playing) saveQueue() }, 15_000)
 
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.setActionHandler('play', toggle)
-    navigator.mediaSession.setActionHandler('pause', toggle)
+    navigator.mediaSession.setActionHandler('play', resume)
+    navigator.mediaSession.setActionHandler('pause', pause)
     navigator.mediaSession.setActionHandler('nexttrack', () => void next())
     navigator.mediaSession.setActionHandler('previoustrack', prev)
   }
   on('player:command', (cmd: string) => {
     if (cmd == 'toggle') toggle()
-    else if (cmd == 'play') { if (!player.playing) toggle() } else if (cmd == 'pause') { if (player.playing) toggle() } else if (cmd == 'next') void next()
+    else if (cmd == 'play') resume()
+    else if (cmd == 'pause') pause()
+    else if (cmd == 'next') void next()
     else if (cmd == 'prev') prev()
     // 通知栏上的「喜欢」「桌面歌词」按钮
     else if (cmd == 'like') { if (player.song) toggleLove(player.song) } else if (cmd == 'lyric') toggleDesktopLyric()
@@ -675,7 +799,10 @@ export const initPlayer = async() => {
   // 在别处点了喜欢 / 取消喜欢：通知栏上的爱心跟着变
   if (nativeAudio) watch(() => isLoved(player.song), updateMediaSession)
   on('lyric:request', pushDesktopLyric)
-  watch(() => settings.showTranslation, pushDesktopLyric)
+  watch(() => settings.showTranslation, () => {
+    pushDesktopLyric()
+    if (isAndroid) sendLinesToNative()
+  })
   updateMediaSession()
   syncState()
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 播放队列抽屉：打开时自动滚动到正在播放的歌曲
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { clearQueue, player, playQueueIndex, removeFromQueue } from '../player'
 import { openSongMenu } from '../songMenu'
 import { go, pickListFor } from '../ui'
@@ -20,11 +20,36 @@ const visible = computed(() => player.queue.slice(range.value.start, range.value
 
 const locate = (smooth = false) => {
   const el = scroller.value
-  if (!el || player.index < 0) return
-  viewH.value = el.clientHeight
-  el.scrollTo({ top: Math.max(0, player.index * ROW_H - el.clientHeight / 2 + ROW_H / 2), behavior: smooth ? 'smooth' : 'auto' })
+  if (!el) return
+  viewH.value = el.clientHeight || 600
+  if (player.index < 0) {
+    scrollTop.value = el.scrollTop
+    return
+  }
+  const top = Math.max(0, player.index * ROW_H - el.clientHeight / 2 + ROW_H / 2)
+  el.scrollTo({ top, behavior: smooth ? 'smooth' : 'auto' })
+  if (!smooth) scrollTop.value = el.scrollTop
 }
-watch(() => player.showQueue, show => { if (show) void nextTick(() => locate()) })
+let ro: ResizeObserver | null = null
+watch(scroller, el => {
+  ro?.disconnect()
+  ro = null
+  if (!el) return
+  viewH.value = el.clientHeight || 600
+  scrollTop.value = el.scrollTop
+  ro = new ResizeObserver(() => {
+    if (!scroller.value) return
+    viewH.value = scroller.value.clientHeight || 600
+    scrollTop.value = scroller.value.scrollTop
+  })
+  ro.observe(el)
+})
+onBeforeUnmount(() => ro?.disconnect())
+watch(() => player.showQueue, show => {
+  if (!show) return
+  scrollTop.value = 0
+  void nextTick(() => locate())
+})
 
 const gotoSource = () => {
   const route = player.source?.route
@@ -57,8 +82,8 @@ const gotoSource = () => {
         <div :style="{ height: player.queue.length * ROW_H + 'px', position: 'relative' }">
           <div class="rows" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
             <div
-              v-for="row in visible" :key="row.song.id" class="q-row" :class="{ current: row.index == player.index }"
-              @dblclick="playQueueIndex(row.index)" @contextmenu="openSongMenu($event, row.song, { recommend: !!row.song._rec, play: () => playQueueIndex(row.index) })"
+              v-for="row in visible" :key="`${row.song.id}-${row.index}`" class="q-row" :class="{ current: row.index == player.index }"
+              @contextmenu="openSongMenu($event, row.song, { recommend: !!row.song._rec, play: () => playQueueIndex(row.index) })"
             >
               <span class="idx">
                 <span v-if="row.index == player.index" class="dot" />

@@ -25,7 +25,7 @@ try {
 
   if (-not $SkipAndroid) {
     Write-Host "== 手机版 $ver"
-    if (-not (Test-Path 'D:\Claude\music\keys\android-keystore.properties')) { throw '缺少安卓发布签名（D:\Claude\music\keys\android-keystore.properties）' }
+    if (-not (Test-Path 'D:\agent\Claude\music\keys\android-keystore.properties')) { throw '缺少安卓发布签名（D:\agent\Claude\music\keys\android-keystore.properties）' }
     npm run build:android 2>&1 | Select-String 'rror|built in' | ForEach-Object { $_.Line }
     Push-Location android
     $env:JAVA_HOME = 'D:\JDK\jdk25'

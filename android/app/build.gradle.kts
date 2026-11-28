@@ -10,7 +10,7 @@ val pkg = groovy.json.JsonSlurper().parse(rootProject.file("../package.json")) a
 val appVersion = pkg["version"] as String
 val appVersionCode = appVersion.split(".").map { it.toInt() }.let { (a, b, c) -> a * 10000 + b * 100 + c }
 
-// 发布签名放在仓库外面（D:\Claude\music\keys）；没有时 release 用 debug 签名
+// 发布签名放在仓库外面（D:\agent\Claude\music\keys）；没有时 release 用 debug 签名
 val keyProps = Properties().apply {
     val f = rootProject.file("../../keys/android-keystore.properties")
     if (f.exists()) f.inputStream().use { load(it) }

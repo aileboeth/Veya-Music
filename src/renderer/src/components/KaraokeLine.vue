@@ -11,6 +11,10 @@ const props = withDefaults(defineProps<{
   dur: number
   /** 正在唱这一句 */
   active: boolean
+  /** 正在播放（暂停时停掉 rAF 并冻结在当前进度） */
+  playing?: boolean
+  /** 暂停状态下同一句内拖动进度时触发单次重绘 */
+  time?: number
   /** 当前播放时间（秒），每一帧调用 */
   getTime: () => number
   /** fill = 逐字填色并抬起；bounce = 逐字跳动；none = 不动 */
@@ -19,20 +23,28 @@ const props = withDefaults(defineProps<{
   stops?: string[]
   /** 单行显示：太长时跟着进度横向滚动 */
   scroll?: boolean
-}>(), { effect: 'fill', stops: () => ['#1f9bff', '#8a46fb'], scroll: false })
+}>(), { playing: true, effect: 'fill', stops: () => ['#1f9bff', '#8a46fb'], scroll: false })
 
 const root = ref<HTMLElement | null>(null)
 const inner = ref<HTMLElement | null>(null)
+const scrolling = ref(false)
 const units = computed(() => makeUnits(props.text, props.words, props.dur))
 const colors = computed(() => units.value.map((_, i) => mixStops(props.stops, (i + 0.5) / units.value.length)))
 
 let raf = 0
 let frame = 0
 let overflow = 0
+let lastMargin = ''
+let unmounted = false
 const clamp = (v: number) => v < 0 ? 0 : v > 1 ? 1 : v
 const easeOut = (p: number) => 1 - (1 - p) * (1 - p)
 
 const els = () => inner.value ? Array.from(inner.value.children) as HTMLElement[] : []
+const setMargin = (val: string) => {
+  if (!inner.value || val == lastMargin) return
+  lastMargin = val
+  inner.value.style.marginLeft = val
+}
 const paint = (el: HTMLElement, p: number, y: number, scale: number) => {
   const key = `${p.toFixed(3)}|${y.toFixed(3)}|${scale.toFixed(3)}`
   if (el.dataset.k == key) return
@@ -42,8 +54,14 @@ const paint = (el: HTMLElement, p: number, y: number, scale: number) => {
 }
 const setAll = (p: number) => { for (const el of els()) paint(el, p, 0, 1) }
 
-const tick = () => {
-  raf = requestAnimationFrame(tick)
+const updateScroll = (t: number) => {
+  if (!props.scroll || !root.value || !inner.value) return
+  if (frame++ % 20 == 0) overflow = Math.max(0, Math.max(inner.value.scrollWidth, root.value.scrollWidth) - root.value.clientWidth)
+  const g = clamp((t / Math.max(0.3, props.dur) - 0.12) / 0.76)
+  setMargin(overflow ? `${(-overflow * g).toFixed(1)}px` : '')
+}
+
+const renderFrame = () => {
   const t = props.getTime() - props.start
   const list = els()
   const us = units.value
@@ -65,30 +83,64 @@ const tick = () => {
     }
     paint(list[i], p, y, scale)
   }
-  if (props.scroll && root.value && inner.value) {
-    if (frame++ % 20 == 0) overflow = Math.max(0, inner.value.scrollWidth - root.value.clientWidth)
-    const g = clamp((t / Math.max(0.3, props.dur) - 0.12) / 0.76)
-    inner.value.style.marginLeft = overflow ? `${(-overflow * g).toFixed(1)}px` : ''
-  }
+  updateScroll(t)
+}
+
+const tick = () => {
+  if (unmounted) { raf = 0; return }
+  raf = requestAnimationFrame(tick)
+  renderFrame()
+}
+
+const scrollTick = () => {
+  if (unmounted) { raf = 0; return }
+  raf = requestAnimationFrame(scrollTick)
+  updateScroll(props.getTime() - props.start)
 }
 
 const sync = () => {
   cancelAnimationFrame(raf)
+  raf = 0
+  if (unmounted) return
   frame = 0
-  if (props.active && props.effect != 'none') tick()
-  else {
+  if (props.effect == 'none') {
     setAll(props.active ? 1 : 0)
-    if (inner.value) inner.value.style.marginLeft = ''
+    const ov = props.scroll && root.value ? Math.max(0, root.value.scrollWidth - root.value.clientWidth) : 0
+    if (props.scroll && props.active && props.playing && ov > 0) {
+      overflow = ov
+      scrolling.value = true
+      raf = requestAnimationFrame(scrollTick)
+    } else {
+      scrolling.value = false
+      setMargin('')
+    }
+    return
+  }
+  scrolling.value = false
+  if (props.active && props.playing) tick()
+  else if (props.active) renderFrame()
+  else {
+    setAll(0)
+    setMargin('')
   }
 }
 onMounted(sync)
-watch(() => [props.active, props.effect], sync)
-watch(units, () => void nextTick(sync))
-onBeforeUnmount(() => cancelAnimationFrame(raf))
+watch(() => [props.active, props.playing, props.effect], sync)
+watch(() => props.time, () => { if (!unmounted && props.active && !props.playing && props.effect != 'none') renderFrame() })
+watch(units, () => void nextTick(() => { if (!unmounted) sync() }))
+onBeforeUnmount(() => {
+  unmounted = true
+  cancelAnimationFrame(raf)
+  raf = 0
+})
 </script>
 
 <template>
-  <span ref="root" class="kl" :class="{ scroll, live: active && effect != 'none' }">
+  <span
+    ref="root" class="kl"
+    :class="{ scroll, ellipsis: scroll && effect == 'none' && !scrolling, live: active && playing && effect != 'none' }"
+    :style="scroll && effect == 'none' && !scrolling ? { color: active ? stops[stops.length - 1] : 'var(--dim, rgba(255, 255, 255, 0.6))' } : undefined"
+  >
     <span ref="inner" class="in"><span v-for="(u, i) in units" :key="i" class="u" :style="{ '--c': colors[i] }">{{ u.s }}</span></span>
   </span>
 </template>
@@ -96,6 +148,9 @@ onBeforeUnmount(() => cancelAnimationFrame(raf))
 <style scoped>
 .kl.scroll { display: block; overflow: hidden; white-space: nowrap; }
 .kl.scroll .in { display: inline-block; padding: 0 4px; }
+.kl.scroll.ellipsis { text-overflow: ellipsis; }
+.kl.scroll.ellipsis .in { display: inline; }
+.kl.scroll.ellipsis .u { display: inline; }
 .u {
   --p: 0;
   display: inline-block; white-space: pre; transform-origin: 50% 85%;

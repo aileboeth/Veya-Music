@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 手机版的外壳：顶部栏 + 页面 + 迷你播放条 + 底部标签；页面本身和电脑版共用
-import { computed, nextTick, onMounted, ref, watch, type Component } from 'vue'
-import { api } from './api'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
+import { api, on } from './api'
 import logo from './assets/logo.svg'
 import DevicesSheet from './components/DevicesSheet.vue'
 import Icon from './components/Icon.vue'
@@ -118,7 +118,15 @@ const onBack = () => {
 
 const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id != sync.deviceId).length)
 
-onMounted(() => { void initSearchHistory() })
+let offVisible: (() => void) | null = null
+onMounted(() => {
+  offVisible = on('win:visible', (v: boolean) => document.documentElement.classList.toggle('win-hidden', !v))
+  void initSearchHistory()
+})
+onBeforeUnmount(() => {
+  clearTimeout(tipTimer)
+  offVisible?.()
+})
 </script>
 
 <template>
@@ -182,7 +190,7 @@ onMounted(() => { void initSearchHistory() })
 </template>
 
 <style scoped>
-.m-app { position: relative; height: 100%; display: flex; flex-direction: column; padding-top: var(--safe-top, 0px); }
+.m-app { position: relative; height: 100%; display: flex; flex-direction: column; padding: var(--safe-top, 0px) var(--inset-right, 0px) 0 var(--inset-left, 0px); }
 .m-top { position: relative; height: 54px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; z-index: 10; }
 .m-top h1 { font-size: 24px; font-weight: 800; margin: 0 0 0 8px; letter-spacing: .3px; }
 .m-top .icon-btn { width: 42px; height: 42px; color: var(--text); }

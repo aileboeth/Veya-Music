@@ -13,27 +13,45 @@ export const router = reactive({
   get canForward(): boolean { return this.index < this.stack.length - 1 },
 })
 
+const stripTransient = (route?: Route) => {
+  if (!route) return
+  for (const k of Object.keys(route.params)) if (k.startsWith('_')) delete route.params[k]
+}
+
 /** 路由参数里以 _ 开头的是一次性指令（例如 _locate），不参与页面缓存 key */
 export const go = (name: string, params: Record<string, any> = {}) => {
   const keyParams: Record<string, any> = {}
   for (const [k, v] of Object.entries(params)) if (!k.startsWith('_')) keyParams[k] = v
-  const route = { ...makeRoute(name, keyParams), params }
+  const route = { ...makeRoute(name, keyParams), params: { ...params } }
   if (router.current.key == route.key) {
     router.stack[router.index] = route
     return
   }
+  stripTransient(router.current)
   router.stack.splice(router.index + 1)
   router.stack.push(route)
   if (router.stack.length > 40) router.stack.shift()
   router.index = router.stack.length - 1
 }
-export const back = () => { if (router.canBack) router.index-- }
+export const back = () => {
+  if (!router.canBack) return
+  stripTransient(router.current)
+  router.index--
+  stripTransient(router.current)
+}
 /** 手机版切换底部标签：清空历史，从这个标签的首页开始 */
 export const resetTo = (name: string, params: Record<string, any> = {}) => {
-  router.stack.splice(0, router.stack.length, makeRoute(name, params))
+  const keyParams: Record<string, any> = {}
+  for (const [k, v] of Object.entries(params)) if (!k.startsWith('_')) keyParams[k] = v
+  router.stack.splice(0, router.stack.length, { ...makeRoute(name, keyParams), params: { ...params } })
   router.index = 0
 }
-export const forward = () => { if (router.canForward) router.index++ }
+export const forward = () => {
+  if (!router.canForward) return
+  stripTransient(router.current)
+  router.index++
+  stripTransient(router.current)
+}
 
 // ---------- 轻提示 ----------
 export const toasts = reactive<Array<{ id: number, text: string, type: string }>>([])

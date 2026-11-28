@@ -42,6 +42,7 @@ export interface SyncState {
   error: string
   pending: number
   devices: any[]
+  clockSeq?: number
 }
 
 const DEFAULT_GROUPS: Record<Group, boolean> = { lists: true, history: true, sources: true, settings: true }
@@ -51,6 +52,8 @@ let conf: SyncConf | null = null
 let mirror = new Map<string, MirrorEntry>()
 let outbox = new Map<string, OutRec>()
 let offset = 0 // 服务器时间 - 本机时间
+let clockCalibrated = false
+let clockSeq = 0
 const state = { online: false, syncing: false, lastSync: 0, error: '', devices: [] as any[] }
 let socket: net.Socket | null = null
 let reconnectTimer: NodeJS.Timeout | null = null
@@ -58,6 +61,10 @@ let reconnectDelay = 2000
 let periodicTimer: NodeJS.Timeout | null = null
 let localTimer: NodeJS.Timeout | null = null
 let pullWanted = false
+let pullFirst = false
+let authFailed = false
+let sessionGen = 0
+let pullGen = 0
 let running: Promise<void> | null = null
 const dirty = new Set<string>()
 let applying = false
@@ -123,6 +130,7 @@ export const getState = (): SyncState => ({
   error: state.error,
   pending: outbox.size,
   devices: state.devices,
+  clockSeq,
 })
 const emitState = () => listeners.state(getState())
 
@@ -167,12 +175,12 @@ const diffDomain = (d: Domain) => {
   return changed
 }
 
-const flushLocal = () => {
+const flushLocal = (all = false) => {
   if (!conf) return 0
   let n = 0
   for (const d of DOMAINS) {
     if (!enabledDomain(d)) continue
-    if (dirty.size && !d.storeKeys.some(k => dirty.has(k))) continue
+    if (!all && dirty.size && !d.storeKeys.some(k => dirty.has(k))) continue
     n += diffDomain(d)
   }
   dirty.clear()
@@ -187,13 +195,19 @@ const onSave = (key: string) => {
   if (localTimer) clearTimeout(localTimer)
   localTimer = setTimeout(() => {
     localTimer = null
+    if (!conf?.enabled || authFailed) return
+    if (pullFirst || !conf.synced || conf.rev === 0) {
+      void kick()
+      return
+    }
     if (flushLocal() || outbox.size) void kick()
   }, 1500)
 }
 
 // ---------------- 远端记录 → 本地 ----------------
-const applyRemote = (recs: Array<{ k: string, v: any, t: number, d: string }>) => {
-  const byDomain = new Map<Domain, Change[]>()
+const applyRemote = (recs: Array<{ k: string, v: any, t: number, d: string }>): boolean => {
+  type Staged = { next: MirrorEntry, prevMirror: MirrorEntry | undefined, prevOutbox: OutRec | undefined, v: any }
+  const byDomain = new Map<Domain, Map<string, Staged>>()
   for (const r of recs) {
     const d = domainOfKey(r.k)
     if (!d || !enabledDomain(d)) continue
@@ -203,24 +217,45 @@ const applyRemote = (recs: Array<{ k: string, v: any, t: number, d: string }>) =
       foreignOwned.set(r.k, Math.max(foreignOwned.get(r.k) ?? 0, r.t))
       continue
     }
-    const m = mirror.get(r.k)
-    if (m && (m.t > r.t || (m.t == r.t && m.d >= r.d))) continue
+    let staged = byDomain.get(d)
+    const cur = staged?.get(r.k)?.next ?? mirror.get(r.k)
+    if (cur && (cur.t > r.t || (cur.t == r.t && cur.d >= r.d))) continue
     const h = hashOf(r.v)
-    mirror.set(r.k, { t: r.t, d: r.d, h, p: typeof r.v?.p == 'number' ? r.v.p : undefined })
-    outbox.delete(r.k)
-    let list = byDomain.get(d)
-    if (!list) byDomain.set(d, list = [])
-    list.push({ k: r.k, v: r.v })
+    const next: MirrorEntry = { t: r.t, d: r.d, h, p: typeof r.v?.p == 'number' ? r.v.p : undefined }
+    if (!staged) byDomain.set(d, staged = new Map())
+    const existing = staged.get(r.k)
+    staged.set(r.k, {
+      next,
+      prevMirror: existing ? existing.prevMirror : mirror.get(r.k),
+      prevOutbox: existing ? existing.prevOutbox : outbox.get(r.k),
+      v: r.v,
+    })
   }
-  if (!byDomain.size) return
+  if (!byDomain.size) return true
   const touched = new Set<string>()
+  const appliedDomains: Domain[] = []
+  let allOk = true
   applying = true
   try {
-    for (const [d, changes] of byDomain) {
+    for (const [d, staged] of byDomain) {
+      const changes: Change[] = []
+      for (const [k, s] of staged) {
+        mirror.set(k, s.next)
+        outbox.delete(k)
+        changes.push({ k, v: s.v })
+      }
       try {
         for (const k of d.apply(ctx(), changes)) touched.add(k)
+        appliedDomains.push(d)
       } catch (err) {
+        allOk = false
         console.error('[sync] apply', d.id, err)
+        // 回滚未应用域的镜像与待发送，避免 diffDomain 把远端数据当成删除墓碑掉
+        for (const [k, s] of staged) {
+          if (s.prevMirror !== undefined) mirror.set(k, s.prevMirror)
+          else mirror.delete(k)
+          if (s.prevOutbox !== undefined) outbox.set(k, s.prevOutbox)
+        }
       }
     }
   } finally {
@@ -229,8 +264,9 @@ const applyRemote = (recs: Array<{ k: string, v: any, t: number, d: string }>) =
   for (const k of touched) bumpVersion(k)
   saveMirror()
   if (touched.size) listeners.data([...touched])
-  // 写回后的数据再比对一次：本地顺序整理之类的差异会作为新的修改发出去
-  for (const d of byDomain.keys()) diffDomain(d)
+  // 写回后的数据再比对一次：只对成功应用的域比对，本地顺序整理之类的差异会作为新的修改发出去
+  for (const d of appliedDomains) diffDomain(d)
+  return allOk
 }
 
 /**
@@ -256,35 +292,128 @@ const restoreOwned = () => {
 // ---------------- 拉取 / 推送 ----------------
 class ResyncError extends Error {}
 const resetForNewStore = (storeId: string) => {
-  conf!.store = storeId
-  conf!.rev = 0
-  conf!.synced = false
+  if (!conf) return
+  pullGen++
+  pullFirst = false
+  conf.store = storeId
+  conf.rev = 0
+  conf.synced = false
   mirror.clear()
   outbox.clear()
   saveConf()
   saveMirror(true)
 }
 
-const pull = async() => {
+const stopForAuthError = () => {
+  authFailed = true
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  reconnectTimer = null
+  socket?.close()
+  socket = null
+}
+
+const utf8Len = (s: string) => Buffer.byteLength(s, 'utf8')
+const MAX_KEY_BYTES = 512
+const MAX_VAL_BYTES = 24 << 20
+
+const pull = async(sGen: number, pGen: number): Promise<boolean> => {
+  if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return false
+  const tc = tconf()
+  let since = conf.rev
+  const fullPull = since === 0
+  const allRecs: Array<{ k: string, v: any, t: number, d: string }> = []
+  let storeId = conf.store
+  let more = false
   for (let page = 0; page < 500; page++) {
-    const r = await net.request(tconf(), 'GET', `/api/pull?since=${conf!.rev}`)
-    if (r.status == 401) throw new Error('密钥不对：服务器可能换过密钥，请重新配对')
+    const q = fullPull ? `/api/pull?since=${since}&all=1` : `/api/pull?since=${since}`
+    const r = await net.request(tc, 'GET', q)
+    if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return false
+    if (r.status == 401) {
+      stopForAuthError()
+      throw new Error('密钥不对：服务器可能换过密钥，请重新配对')
+    }
     if (r.status != 200 || !r.json) throw new Error(r.json?.error ?? `服务器返回 ${r.status}`)
-    if (r.json.store && conf!.store && r.json.store != conf!.store) {
+    if (typeof r.json.time == 'number' && !clockCalibrated) {
+      offset = r.json.time - Date.now()
+      clockSeq++
+    }
+    if (r.json.store && conf.store && r.json.store != conf.store) {
       // 服务器数据被清空 / 换了一台：当作第一次同步
       resetForNewStore(r.json.store)
       throw new ResyncError()
     }
-    if (!conf!.store) conf!.store = r.json.store
-    applyRemote(r.json.records ?? [])
-    conf!.rev = r.json.rev ?? conf!.rev
-    saveMirror(true)
-    if (!r.json.more) break
+    if (r.json.store) storeId = r.json.store
+    const recs = r.json.records ?? []
+    for (const rec of recs) allRecs.push(rec)
+    const nextRev = typeof r.json.rev == 'number' ? r.json.rev : since
+    more = !!r.json.more
+    if (more && nextRev <= since) throw new Error('服务器分页游标未推进，请稍后重试')
+    since = nextRev
+    if (!more) break
   }
+  if (more) throw new Error('同步数据分页过多，请稍后重试')
+  if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return false
+  if (!conf.store && storeId) conf.store = storeId
+  // 所有分页全部拉完后再一次性应用，避免 L/ 与 S/、U/ 与 X/ 被分页拆开后互相墓碑删除
+  const appliedOk = applyRemote(allRecs)
+  if (!appliedOk) {
+    saveMirror(true)
+    throw new Error('部分同步数据应用失败，稍后将重试')
+  }
+  conf.rev = since
+  saveMirror(true)
+  return true
 }
 
-const push = async() => {
+const pushBatch = async(batch: OutRec[], tc: net.TransportConf, storeId: string | undefined, sGen: number, pGen: number): Promise<boolean> => {
+  if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return false
+  const r = await net.request(tc, 'POST', '/api/push', { store: storeId, records: batch }, 120_000)
+  if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return false
+  if (r.status == 409) {
+    resetForNewStore(r.json?.store)
+    throw new ResyncError()
+  }
+  if (r.status == 401) {
+    stopForAuthError()
+    throw new Error('密钥不对：服务器可能换过密钥，请重新配对')
+  }
+  if (r.status == 400 && (!r.json?.error || r.json.error == '记录格式不对')) {
+    if (batch.length > 1) {
+      const mid = batch.length >> 1
+      if (!await pushBatch(batch.slice(0, mid), tc, storeId, sGen, pGen)) return false
+      return pushBatch(batch.slice(mid), tc, storeId, sGen, pGen)
+    }
+    const bad = batch[0]
+    console.warn('[sync] dropping server-rejected record:', bad.k.slice(0, 80))
+    if (outbox.get(bad.k) === bad) outbox.delete(bad.k)
+    saveMirror()
+    return true
+  }
+  if (r.status != 200) throw new Error(r.json?.error ?? `服务器返回 ${r.status}`)
+  if (typeof r.json?.time == 'number' && !clockCalibrated) {
+    offset = r.json.time - Date.now()
+    clockSeq++
+  }
+  for (const rec of batch) if (outbox.get(rec.k) === rec) outbox.delete(rec.k)
+  saveMirror()
+  return true
+}
+
+const push = async(sGen: number, pGen: number) => {
+  // 清理超过服务端限制的异常记录（防止旧版遗留超长 key 永久卡死待发送队列）
+  let dropped = 0
+  for (const [k, rec] of [...outbox]) {
+    const valBytes = utf8Len(typeof rec.v == 'string' ? JSON.stringify(rec.v) : JSON.stringify(rec.v ?? null))
+    if (!rec.k || utf8Len(rec.k) > MAX_KEY_BYTES || !(rec.t > 0) || valBytes > MAX_VAL_BYTES) {
+      console.warn('[sync] dropping invalid outbox record:', String(rec.k ?? k).slice(0, 80))
+      outbox.delete(k)
+      dropped++
+    }
+  }
+  if (dropped) saveMirror()
+
   while (outbox.size) {
+    if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return
     // 分批发送，每批不超过约 8 MB
     const batch: OutRec[] = []
     let size = 0
@@ -294,58 +423,65 @@ const push = async() => {
       batch.push(rec)
       size += s
     }
-    const r = await net.request(tconf(), 'POST', '/api/push', { store: conf!.store, records: batch }, 120_000)
-    if (r.status == 409) {
-      resetForNewStore(r.json?.store)
-      throw new ResyncError()
-    }
-    if (r.status == 401) throw new Error('密钥不对：服务器可能换过密钥，请重新配对')
-    if (r.status != 200) throw new Error(r.json?.error ?? `服务器返回 ${r.status}`)
-    if (r.json?.time) offset = r.json.time - Date.now()
-    for (const rec of batch) if (outbox.get(rec.k) === rec) outbox.delete(rec.k)
-    saveMirror()
+    if (!await pushBatch(batch, tconf(), conf.store, sGen, pGen)) return
   }
 }
 
-const syncRound = async() => {
-  if (!conf!.synced) {
+const syncRound = async(sGen: number) => {
+  if (sGen !== sessionGen || !conf?.enabled) return
+  const pGen = pullGen
+  if (!conf.synced) {
     // 第一次同步（或服务器数据被重置过）：先把服务器上已有的拉下来，两边都有的以服务器为准；
     // 本地独有的（歌单里多的歌、服务器上没有的设置）再推上去
     outbox.clear()
     mirror.clear()
-    conf!.rev = 0
-    await pull()
+    conf.rev = 0
+    if (!await pull(sGen, pGen)) return
+    if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return
     for (const d of DOMAINS) if (enabledDomain(d)) diffDomain(d)
     dirty.clear()
-    conf!.synced = true
+    conf.synced = true
+    pullFirst = false
     saveMirror(true)
+  } else if (pullFirst || conf.rev === 0) {
+    // 新启用分组 / 重新开启同步：先拉取合并服务器记录，再全量比对已启用分组，避免本地旧数据覆盖服务器
+    if (!await pull(sGen, pGen)) return
+    if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return
+    pullFirst = false
+    flushLocal(true)
   } else {
     flushLocal()
-    await pull()
+    if (!await pull(sGen, pGen)) return
+    if (sGen !== sessionGen || pGen !== pullGen || !conf?.enabled) return
   }
   restoreOwned()
-  await push()
+  await push(sGen, pGen)
 }
 
-const runOnce = async() => {
-  if (!conf?.enabled) return
+const runOnce = async(sGen: number) => {
+  if (sGen !== sessionGen || !conf?.enabled) return
   state.syncing = true
   emitState()
   try {
     try {
-      await syncRound()
+      await syncRound(sGen)
     } catch (err) {
+      if (sGen !== sessionGen) return
       if (!(err instanceof ResyncError)) throw err
-      await syncRound()
+      await syncRound(sGen)
     }
+    if (sGen !== sessionGen) return
     state.lastSync = Date.now()
     state.error = ''
   } catch (err: any) {
+    if (sGen !== sessionGen) return
     state.error = err instanceof ResyncError ? '服务器的数据被重置过，稍后会重新同步' : String(err?.message ?? err)
   } finally {
-    state.syncing = false
-    saveMirror(true)
-    emitState()
+    if (sGen === sessionGen) {
+      state.syncing = false
+      saveMirror(true)
+      emitState()
+    }
   }
 }
 
@@ -386,7 +522,7 @@ export const setActivity = (a: { foreground?: boolean, playing?: boolean }) => {
     if (localTimer) {
       clearTimeout(localTimer)
       localTimer = null
-      flushLocal()
+      if (!(pullFirst || !conf.synced || conf.rev === 0)) flushLocal()
     }
     void kick(true)
   }
@@ -394,7 +530,7 @@ export const setActivity = (a: { foreground?: boolean, playing?: boolean }) => {
 
 /** 安排一次同步；正在同步时等它结束再来一次。手机在后台时只记下来，回到前台再同步（force 除外） */
 const kick = (force = false) => {
-  if (!conf?.enabled) return Promise.resolve()
+  if (!conf?.enabled || authFailed) return Promise.resolve()
   if (!foreground && !force) {
     return running ?? Promise.resolve()
   }
@@ -402,59 +538,99 @@ const kick = (force = false) => {
     pullWanted = true
     return running
   }
-  running = runOnce().finally(() => {
-    running = null
-    if (pullWanted) {
-      pullWanted = false
-      void kick()
+  const sGen = sessionGen
+  const myRun = runOnce(sGen).finally(() => {
+    if (running === myRun) {
+      running = null
+      if (pullWanted && sGen === sessionGen) {
+        pullWanted = false
+        void kick()
+      }
     }
   })
-  return running
+  running = myRun
+  return myRun
 }
 
 // ---------------- 实时通道 ----------------
 const connect = () => {
-  if (!conf?.enabled || socket || !wantSocket()) return
+  if (!conf?.enabled || socket || !wantSocket() || authFailed) return
   const c = conf
-  socket = net.openSocket(tconf(), () => {
-    socket?.send({ type: 'auth', key: c.key, device: { id: c.device.id, name: c.device.name, platform: PLATFORM, version: appVersion } })
+  const sGen = sessionGen
+  let sock: net.Socket | null = null
+  sock = net.openSocket(tconf(), () => {
+    if (sGen !== sessionGen || (sock && socket !== sock)) return
+    sock?.send({ type: 'auth', key: c.key, device: { id: c.device.id, name: c.device.name, platform: PLATFORM, version: appVersion } })
   }, msg => {
+    if (sGen !== sessionGen || (sock && socket !== sock)) return
     switch (msg.type) {
       case 'ready':
         state.online = true
+        state.error = ''
+        authFailed = false
         reconnectDelay = 2000
-        if (msg.time) offset = msg.time - Date.now()
+        if (typeof msg.time == 'number' && !clockCalibrated) {
+          offset = msg.time - Date.now()
+          clockSeq++
+        }
         state.devices = msg.devices ?? []
         emitState()
-        if (msg.rev != c.rev || outbox.size) void kick()
-        socket?.send({ type: 'ping', t0: Date.now() })
+        if (msg.store && conf?.store && msg.store != conf.store) {
+          resetForNewStore(msg.store)
+          void kick()
+        } else if (msg.rev != conf?.rev || outbox.size) {
+          void kick()
+        }
+        sock?.send({ type: 'ping', t0: Date.now() })
         break
       case 'rev':
-        if (msg.rev > (conf?.rev ?? 0)) void kick()
+        if (msg.store && conf?.store && msg.store != conf.store) {
+          resetForNewStore(msg.store)
+          void kick()
+        } else if (msg.rev > (conf?.rev ?? 0)) {
+          void kick()
+        }
         break
       case 'devices':
         state.devices = msg.list ?? []
         emitState()
         break
-      case 'np':
+      case 'np': {
+        const dev = state.devices.find(d => d.id == msg.device)
+        if (dev) dev.np = msg.state ?? undefined
         listeners.np(msg.device, msg.state)
         break
+      }
       case 'cmd':
       case 'cmdError':
+      case 'cmdOk':
         listeners.cmd(msg)
         break
       case 'pong': {
         const t1 = Date.now()
-        if (typeof msg.ts == 'number' && t1 - msg.t0 < 3000) offset = msg.ts - (msg.t0 + t1) / 2
+        if (typeof msg.ts == 'number' && t1 - msg.t0 < 3000) {
+          offset = msg.ts - (msg.t0 + t1) / 2
+          clockCalibrated = true
+          clockSeq++
+          emitState()
+        }
         lastRtt = t1 - msg.t0
         break
       }
       case 'error':
-        state.error = msg.error ?? '连接被拒绝'
+        state.error = msg.auth === false
+          ? `${msg.error ?? '密钥不对'}：请重新配对或更新密钥`
+          : (msg.error ?? '连接被拒绝')
+        if (msg.auth === false) {
+          authFailed = true
+          if (reconnectTimer) clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
         emitState()
         break
     }
   }, reason => {
+    if (sGen !== sessionGen || (sock && socket !== sock)) return
     socket = null
     const wasOnline = state.online
     state.online = false
@@ -464,16 +640,25 @@ const connect = () => {
       state.error = reason
       emitState()
     }
-    if (!conf?.enabled || reason == 'closed' || !wantSocket()) return
+    if (!conf?.enabled || reason == 'closed' || !wantSocket() || authFailed) return
     if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnectTimer = setTimeout(() => { reconnectTimer = null; connect() }, reconnectDelay)
     reconnectDelay = Math.min(60_000, reconnectDelay * 2)
   })
+  socket = sock
 }
 let lastRtt = 0
 let appVersion = ''
 
 const stopAll = () => {
+  sessionGen++
+  pullGen++
+  pullWanted = false
+  pullFirst = false
+  clockCalibrated = false
+  authFailed = false
+  running = null
+  state.syncing = false
   if (reconnectTimer) clearTimeout(reconnectTimer)
   reconnectTimer = null
   socket?.close()
@@ -484,12 +669,17 @@ const stopAll = () => {
   periodicTimer = null
   if (idleTimer) clearTimeout(idleTimer)
   idleTimer = null
+  if (localTimer) clearTimeout(localTimer)
+  localTimer = null
+  dirty.clear()
+  foreignOwned.clear()
 }
 
 const startAll = () => {
   if (!conf?.enabled) return
   connect()
   periodicTimer ??= setInterval(() => {
+    if (authFailed) return
     if (!state.online && wantSocket()) connect()
     void kick()
     socket?.send({ type: 'ping', t0: Date.now() })
@@ -547,7 +737,10 @@ export const pair = async(code: string, deviceName?: string) => {
   test.store ??= r.json.store
   if (r.json.name) test.server = r.json.name
   conf = test
-  if (r.json.time) offset = r.json.time - Date.now()
+  if (r.json.time) {
+    offset = r.json.time - Date.now()
+    clockSeq++
+  }
   saveConf()
   saveMirror(true)
   state.error = ''
@@ -571,8 +764,11 @@ export const setEnabled = (enabled: boolean) => {
   if (!conf) return getState()
   conf.enabled = enabled
   saveConf()
-  if (enabled) startAll()
-  else stopAll()
+  if (enabled) {
+    authFailed = false
+    pullFirst = true
+    startAll()
+  } else stopAll()
   emitState()
   return getState()
 }
@@ -581,8 +777,12 @@ export const setGroups = (groups: Partial<Record<Group, boolean>>) => {
   if (!conf) return getState()
   const turnedOn = Object.entries(groups).some(([g, v]) => v && !conf!.groups[g as Group])
   conf.groups = { ...conf.groups, ...groups }
-  // 新打开的一类数据：从头拉一遍（之前跳过了它的记录）
-  if (turnedOn) conf.rev = 0
+  // 新打开的一类数据：打断在途 pull 并先从头拉取合并，避免本地旧数据盖掉服务器
+  if (turnedOn) {
+    pullGen++
+    pullFirst = true
+    conf.rev = 0
+  }
   saveConf()
   saveMirror(true)
   void kick()
@@ -607,6 +807,7 @@ export const setDeviceName = (name: string) => {
 
 export const syncNow = async() => {
   if (!conf) throw new Error('还没有配对同步服务器')
+  authFailed = false
   if (!state.online) connect()
   await kick(true)
   if (state.error) throw new Error(state.error)

@@ -2,10 +2,14 @@
 import { httpCancel, httpRaw } from '../http'
 import { newId } from '../native'
 
+const isBytes = (v: any): v is ArrayBufferView => Buffer.isBuffer(v) || ArrayBuffer.isView(v)
+const toBuf = (v: ArrayBufferView) => Buffer.isBuffer(v) ? v : Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+
 const flatten = (obj: any, prefix = '', out: Array<[string, string]> = []) => {
   for (const [k, v] of Object.entries(obj ?? {})) {
     const key = prefix ? `${prefix}[${k}]` : k
-    if (v && typeof v == 'object' && !Buffer.isBuffer(v)) flatten(v, key, out)
+    if (isBytes(v)) out.push([key, toBuf(v).toString('utf8')])
+    else if (v && typeof v == 'object') flatten(v, key, out)
     else if (v !== undefined) out.push([key, String(v ?? '')])
   }
   return out
@@ -16,7 +20,7 @@ const multipart = (data: any) => {
   const parts: Buffer[] = []
   for (const [k, v] of Object.entries<any>(data ?? {})) {
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n`))
-    parts.push(Buffer.isBuffer(v) ? v : Buffer.from(String(v ?? '')))
+    parts.push(isBytes(v) ? toBuf(v) : Buffer.from(String(v ?? '')))
     parts.push(Buffer.from('\r\n'))
   }
   parts.push(Buffer.from(`--${boundary}--\r\n`))
@@ -42,20 +46,22 @@ export const request = (method: string, url: string, data: any, options: any = {
   const json = !!options.json || (options.json !== false && headers['content-type'] == 'application/json')
   let body: string | undefined
   let bodyType: 'text' | 'base64' = 'text'
+  const noBody = m == 'GET' || m == 'HEAD'
   if (data != null && data !== '') {
-    if (options.multipart) {
+    if (noBody) {
+      // OkHttp 不允许 GET/HEAD 带请求体；对象参数按查询串拼接，避免 IllegalArgumentException
+      if (typeof data == 'object' && !isBytes(data)) {
+        const qs = new URLSearchParams(flatten(data)).toString()
+        url = url.replace(/\?.*|$/, '?' + qs)
+      }
+    } else if (options.multipart) {
       const mp = multipart(data)
       body = mp.body.toString('base64')
       bodyType = 'base64'
       headers['content-type'] = mp.type
-    } else if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
-      body = Buffer.from(data).toString('base64')
+    } else if (isBytes(data)) {
+      body = toBuf(data).toString('base64')
       bodyType = 'base64'
-    } else if (m == 'GET' && !json) {
-      if (typeof data == 'object') {
-        const qs = new URLSearchParams(flatten(data)).toString()
-        url = url.replace(/\?.*|$/, '?' + qs)
-      }
     } else {
       body = typeof data == 'string' ? data : json ? JSON.stringify(data) : new URLSearchParams(flatten(data)).toString()
     }
@@ -69,7 +75,7 @@ export const request = (method: string, url: string, data: any, options: any = {
   httpRaw({ url, method: m, headers, body, bodyType, timeout, follow, cancelId }).then(r => {
     if (aborted) return
     const raw = Buffer.from(r.body ?? '', 'base64')
-    const type = r.headers['content-type'] ?? ''
+    const type = String(r.headers['content-type'] ?? '')
     let parsed: any = raw
     if (/json/i.test(type) && options.parse !== false) {
       try { parsed = JSON.parse(raw.toString('utf8')) } catch { parsed = raw.toString('utf8') }

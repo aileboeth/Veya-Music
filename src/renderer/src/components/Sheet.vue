@@ -17,7 +17,7 @@ const emit = defineEmits<{ close: [] }>()
 </template>
 
 <style scoped>
-.sheet-mask { position: fixed; inset: 0; z-index: 140; background: rgba(8, 12, 26, 0.38); display: flex; align-items: center; justify-content: center; }
+.sheet-mask { position: fixed; inset: 0; z-index: 110; background: rgba(8, 12, 26, 0.38); display: flex; align-items: center; justify-content: center; }
 .sheet { width: 420px; max-width: calc(100vw - 40px); max-height: 80vh; overflow-y: auto; padding: 18px 18px 20px; border-radius: 20px; background: var(--panel-strong); border: 1px solid var(--border); box-shadow: var(--shadow); backdrop-filter: blur(30px); }
 .grip { display: none; }
 .sheet-title { font-size: 16px; font-weight: 700; margin: 2px 4px 12px; }

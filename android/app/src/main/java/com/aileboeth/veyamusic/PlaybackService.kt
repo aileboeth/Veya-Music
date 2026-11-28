@@ -35,10 +35,11 @@ class PlaybackService : MediaSessionService() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        likedShown = PlayerHub.notifyInfo().liked
         session = MediaSession.Builder(this, JsPlayer(PlayerHub.player))
             .setSessionActivity(open)
             .setCallback(callback)
-            .setMediaButtonPreferences(buttons(false))
+            .setMediaButtonPreferences(buttons(likedShown))
             .build()
         ensureChannel()
         // 标准媒体通知：vivo / 小米 / 原生 Android 都按自己系统的样式画（封面、歌名、按钮），和其他音乐 App 一致
@@ -145,7 +146,7 @@ class PlaybackService : MediaSessionService() {
         val p = PlayerHub.player
         // 没在放歌时，划掉应用就彻底退出
         if (!p.playWhenReady || p.mediaItemCount == 0) {
-            LyricOverlay.hide()
+            LyricOverlay.hide(notify = true)
             stopSelf()
         }
     }

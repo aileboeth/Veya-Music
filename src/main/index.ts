@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron'
 import fs from 'fs'
 import path from 'path'
-import { flushAll, load, save, version as dataVersion } from './store'
+import { bumpVersion, flushAll, load, save, version as dataVersion } from './store'
 import * as sync from './sync/engine'
 import * as userApi from './userApi'
 import * as music from './music'
@@ -40,11 +40,18 @@ const overlayColors = (dark: boolean) => ({ color: '#00000000', symbolColor: dar
 
 const createMainWindow = () => {
   const bounds = load<any>('window', {})
+  const width = typeof bounds.width == 'number' && bounds.width >= 940 ? bounds.width : 1180
+  const height = typeof bounds.height == 'number' && bounds.height >= 600 ? bounds.height : 760
+  const hasPos = typeof bounds.x == 'number' && typeof bounds.y == 'number' && Number.isFinite(bounds.x) && Number.isFinite(bounds.y)
+  const visible = hasPos && screen.getAllDisplays().some(({ workArea: a }) =>
+    bounds.x + width > a.x + 100 && bounds.x < a.x + a.width - 100 &&
+    bounds.y >= a.y - 10 && bounds.y < a.y + a.height - 60,
+  )
   mainWin = new BrowserWindow({
-    width: bounds.width ?? 1180,
-    height: bounds.height ?? 760,
-    x: bounds.x,
-    y: bounds.y,
+    width,
+    height,
+    x: visible ? bounds.x : undefined,
+    y: visible ? bounds.y : undefined,
     minWidth: 940,
     minHeight: 600,
     show: false,
@@ -62,8 +69,11 @@ const createMainWindow = () => {
       backgroundThrottling: false,
     },
   })
-  if (bounds.maximized) mainWin.maximize()
-  mainWin.once('ready-to-show', () => mainWin?.show())
+  mainWin.once('ready-to-show', () => {
+    if (!mainWin || mainWin.isDestroyed()) return
+    if (bounds.maximized) mainWin.maximize()
+    mainWin.show()
+  })
   mainWin.on('close', event => {
     if (mainWin && !mainWin.isMaximized() && !mainWin.isMinimized()) save('window', { ...mainWin.getBounds(), maximized: false })
     else if (mainWin?.isMaximized()) save('window', { ...load<any>('window', {}), maximized: true })
@@ -73,8 +83,8 @@ const createMainWindow = () => {
     }
   })
   // 窗口看不见的时候（最小化 / 收到托盘）通知页面停掉律动和动画，省 CPU 和显卡
-  const tellVisible = () => sendMain('win:visible', !!mainWin && mainWin.isVisible() && !mainWin.isMinimized())
-  for (const name of ['show', 'hide', 'minimize', 'restore'] as const) mainWin.on(name as any, tellVisible)
+  const tellVisible = () => sendMain('win:visible', !!mainWin && !mainWin.isDestroyed() && mainWin.isVisible() && !mainWin.isMinimized())
+  for (const name of ['show', 'hide', 'minimize', 'restore', 'focus'] as const) mainWin.on(name as any, tellVisible)
   mainWin.on('closed', () => {
     mainWin = null
     if (!quitting) app.quit()
@@ -99,6 +109,7 @@ const lyricConf = () => ({ fontSize: 30, locked: false, color: 'aurora', mode: '
 const saveLyricConf = (patch: any) => {
   const s = settings()
   s.desktopLyric = { ...lyricConf(), ...patch }
+  bumpVersion('settings')
   save('settings', s)
   sendMain('settings:changed', s)
   sendLyric('lyric:conf', s.desktopLyric)
@@ -384,16 +395,21 @@ const api: Record<string, (...args: any[]) => any> = {
   'lyric.close': closeLyricWindow,
   'lyric.command': (cmd: string) => { sendMain('player:command', cmd) },
   'lyric.dragStart': () => {
-    if (lyricWin && !lyricWin.isDestroyed()) lyricDragBounds = lyricWin.getBounds()
+    if (!lyricWin || lyricWin.isDestroyed()) return
+    const b = lyricWin.getBounds()
+    const conf = lyricConf() as any
+    lyricDragBounds = { x: b.x, y: b.y, width: conf.width ?? 640, height: lyricHeight(conf) }
   },
   'lyric.dragMove': (dx: number, dy: number) => {
     if (!lyricWin || lyricWin.isDestroyed() || !lyricDragBounds) return
-    // 带上宽高一起设置，避免高 DPI 下拖动时窗口尺寸漂移
+    // 带上配置宽高一起设置，避免高 DPI 下拖动时窗口尺寸漂移
     lyricWin.setBounds({ ...lyricDragBounds, x: Math.round(lyricDragBounds.x + dx), y: Math.round(lyricDragBounds.y + dy) })
   },
   'lyric.dragEnd': () => {
     lyricDragBounds = null
-    if (lyricWin && !lyricWin.isDestroyed()) saveLyricConf(lyricWin.getBounds())
+    if (!lyricWin || lyricWin.isDestroyed()) return
+    const b = lyricWin.getBounds()
+    saveLyricConf({ x: b.x, y: b.y })
   },
   // 锁定状态下鼠标移到解锁按钮上时，临时接收鼠标事件
   'lyric.hover': (inside: boolean) => {
@@ -404,9 +420,9 @@ const api: Record<string, (...args: any[]) => any> = {
 
 const initIpc = () => {
   ipcMain.handle('veya', async(_event, method: string, ...args: any[]) => {
-    const fn = api[method]
-    if (!fn) throw new Error('未知的方法: ' + method)
     try {
+      const fn = api[method]
+      if (!fn) throw new Error('未知的方法: ' + method)
       return { ok: true, data: await fn(...args) }
     } catch (err: any) {
       return { ok: false, message: String(err?.message ?? err), details: err?.details }
@@ -430,7 +446,19 @@ const runDevScript = () => {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
+  // Windows 未最小化被遮挡时，原生窗口遮挡检测与 backgroundThrottling: false 容易状态失步导致合成器停在旧帧
+  if (process.platform === 'win32') {
+    const prev = app.commandLine.getSwitchValue('disable-features')
+    const feats = new Set(prev.split(',').map(s => s.trim()).filter(Boolean))
+    feats.add('CalculateNativeWinOcclusion')
+    feats.add('ApplyNativeOcclusionToCompositor')
+    app.commandLine.appendSwitch('disable-features', [...feats].join(','))
+    app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+  }
   app.on('second-instance', showMain)
+  app.on('child-process-gone', (_e, details) => {
+    console.error('[child-process-gone]', details.type, details.reason, details.exitCode, details.serviceName || details.name || '')
+  })
   app.setAppUserModelId('com.aileboeth.veyamusic')
 
   void app.whenReady().then(async() => {
@@ -451,8 +479,13 @@ if (!app.requestSingleInstanceLock()) {
       state: st => sendMain('sync:state', st),
       data: keys => {
         for (const key of keys) {
-          if (key == 'settings') sendMain('settings:changed', load('settings', {}))
-          else sendMain('data:changed', key)
+          if (key == 'settings') {
+            sendMain('settings:changed', load('settings', {}))
+            sendLyric('lyric:conf', lyricConf())
+            fitLyricWindow()
+            applyLyricLock()
+            updateTray()
+          } else sendMain('data:changed', key)
         }
       },
       np: (device, st) => sendMain('sync:np', device, st),
@@ -480,6 +513,9 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     quitting = true
     userApi.closeAll()
+    flushAll()
+  })
+  app.on('will-quit', () => {
     flushAll()
   })
   app.on('window-all-closed', () => {

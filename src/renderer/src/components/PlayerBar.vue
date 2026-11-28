@@ -96,7 +96,7 @@ const locate = () => {
       </div>
       <div class="progress">
         <span class="time">{{ formatTime(shownTime) }}</span>
-        <Slider class="bar" :value="player.time" :max="player.duration" :disabled="!player.song" @input="seeking = $event" @change="seek($event); seeking = null" />
+        <Slider class="bar" :value="player.time" :max="player.duration" :disabled="!player.song" @input="seeking = $event" @change="seek($event); seeking = null" @cancel="seeking = null" />
         <span class="time">{{ formatTime(player.duration) }}</span>
       </div>
     </div>

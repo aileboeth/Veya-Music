@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 
 const props = withDefaults(defineProps<{ value: number, max: number, buffered?: number, disabled?: boolean }>(), { buffered: 0 })
-const emit = defineEmits<{ change: [value: number], input: [value: number] }>()
+const emit = defineEmits<{ change: [value: number], input: [value: number], cancel: [] }>()
 
 const el = ref<HTMLElement | null>(null)
 const dragging = ref(false)
@@ -33,10 +33,15 @@ const onUp = (e: PointerEvent) => {
   dragging.value = false
   emit('change', valueAt(e))
 }
+const onCancel = () => {
+  if (!dragging.value) return
+  dragging.value = false
+  emit('cancel')
+}
 </script>
 
 <template>
-  <div ref="el" class="slider" :class="{ dragging, disabled }" @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp" @pointercancel="dragging = false">
+  <div ref="el" class="slider" :class="{ dragging, disabled }" @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp" @pointercancel="onCancel">
     <div class="track">
       <div class="fill" :style="{ width: percent + '%' }" />
     </div>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 桌面歌词窗口：逐字填色 / 跳动、换句动画、间奏圆点、单行或双行交错
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, on } from './api'
 import Icon from './components/Icon.vue'
 import KaraokeLine from './components/KaraokeLine.vue'
@@ -28,6 +28,15 @@ let base = { pos: 0, at: performance.now() }
 const getTime = () => data.playing ? base.pos + (performance.now() - base.at) / 1000 : base.pos
 const now = ref(0)
 let clock: any = null
+let unmounted = false
+const unsubs: Array<() => void> = []
+
+const syncClock = () => {
+  clearInterval(clock)
+  clock = null
+  if (!unmounted && data.playing) clock = setInterval(() => { now.value = getTime() }, 120)
+}
+watch(() => data.playing, syncClock)
 
 const setConf = (patch: Record<string, any>) => {
   Object.assign(conf, patch)
@@ -39,17 +48,26 @@ const ALIGN_NAME: Record<string, string> = { left: '居左', center: '居中', r
 const EFFECT_NAME: Record<string, string> = { fill: '填色', bounce: '跳动', none: '静态' }
 
 onMounted(async() => {
-  Object.assign(conf, await api('lyric.conf'))
-  on('lyric:data', (d: any) => {
+  const saved = await api('lyric.conf').catch(() => null)
+  if (unmounted) return
+  if (saved) Object.assign(conf, saved)
+  unsubs.push(on('lyric:data', (d: any) => {
     Object.assign(data, d)
     base = { pos: d.pos ?? 0, at: performance.now() }
     now.value = getTime()
-  })
-  on('lyric:conf', (c: any) => Object.assign(conf, c))
-  clock = setInterval(() => { now.value = getTime() }, 120)
+  }))
+  unsubs.push(on('lyric:conf', (c: any) => Object.assign(conf, c)))
+  syncClock()
   void api('lyric.ready')
 })
-onBeforeUnmount(() => clearInterval(clock))
+onBeforeUnmount(() => {
+  unmounted = true
+  for (const off of unsubs) off()
+  clearInterval(clock)
+  clearTimeout(hideTimer)
+  cancelAnimationFrame(raf)
+  raf = 0
+})
 
 /** 间奏：这一句唱完了、离下一句还有好一会儿 → 显示三个会「充气」的圆点 */
 const gap = computed(() => {
@@ -104,6 +122,8 @@ const onDrag = (e: PointerEvent) => {
 const onUp = () => {
   if (!drag) return
   drag = null
+  cancelAnimationFrame(raf)
+  raf = 0
   void api('lyric.dragEnd')
 }
 </script>
@@ -159,7 +179,7 @@ const onUp = () => {
         <div v-for="(r, ri) in rows" :key="ri" class="row main" :class="[ri ? 'r-right' : 'r-left', { wait: !r.active }]">
           <Transition name="swap">
             <div v-if="r.line" :key="r.key" class="cell">
-              <KaraokeLine :text="r.line.text" :words="r.line.words ?? undefined" :start="r.line.start" :dur="r.line.dur" :active="r.active" :get-time="getTime" :effect="conf.effect" :stops="stops" scroll />
+              <KaraokeLine :text="r.line.text" :words="r.line.words ?? undefined" :start="r.line.start" :dur="r.line.dur" :active="r.active" :playing="data.playing" :time="r.active ? data.pos : undefined" :get-time="getTime" :effect="conf.effect" :stops="stops" scroll />
             </div>
           </Transition>
         </div>
@@ -170,7 +190,7 @@ const onUp = () => {
         <div class="row main">
           <Transition name="swap">
             <div :key="data.index" class="cell">
-              <KaraokeLine :text="data.line!.text" :words="data.line!.words ?? undefined" :start="data.line!.start" :dur="data.line!.dur" active :get-time="getTime" :effect="conf.effect" :stops="stops" scroll />
+              <KaraokeLine :text="data.line!.text" :words="data.line!.words ?? undefined" :start="data.line!.start" :dur="data.line!.dur" active :playing="data.playing" :time="data.pos" :get-time="getTime" :effect="conf.effect" :stops="stops" scroll />
             </div>
           </Transition>
         </div>
@@ -226,6 +246,7 @@ button { font: inherit; border: 0; background: none; color: inherit; cursor: poi
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 
 .dots { display: flex; align-items: center; justify-content: center; gap: 0.36em; overflow: visible; animation: breathe 2.4s ease-in-out infinite; }
+.paused .dots { animation-play-state: paused; }
 .a-left .dots { justify-content: flex-start; padding-left: 0.3em; }
 .a-right .dots { justify-content: flex-end; padding-right: 0.3em; }
 .dots i { width: 0.42em; height: 0.42em; border-radius: 50%; background: #fff; transition: opacity .25s, transform .25s; }

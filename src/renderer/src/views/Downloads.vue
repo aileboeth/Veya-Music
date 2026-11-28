@@ -10,12 +10,22 @@ defineProps<{ params: Record<string, any> }>()
 const tasks = ref<any[]>([])
 const dir = ref('')
 let off: (() => void) | null = null
+let unmounted = false
 onMounted(async() => {
-  tasks.value = await api('dl.list')
-  dir.value = await api('dl.dir')
   off = on('downloads:changed', (list: any[]) => { tasks.value = list })
+  const [list, d] = await Promise.all([
+    api<any[]>('dl.list').catch(() => null),
+    api<string>('dl.dir').catch(() => ''),
+  ])
+  if (unmounted) return
+  if (list) tasks.value = list
+  if (d) dir.value = d
 })
-onBeforeUnmount(() => off?.())
+onBeforeUnmount(() => {
+  unmounted = true
+  off?.()
+  off = null
+})
 
 const statusText = (t: any) => {
   switch (t.status) {

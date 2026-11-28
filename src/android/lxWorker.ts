@@ -112,7 +112,21 @@ const makeLx = (meta: any, script: string) => ({
         onError(err.message)
       }
     })
-    const enc = (v: any) => Buffer.isBuffer(v) || v instanceof Uint8Array ? { b64: Buffer.from(v).toString('base64') } : v
+    const cloneNested = (v: any, seen = new WeakSet()): any => {
+      if (Buffer.isBuffer(v) || ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice()
+      if (!v || typeof v != 'object') return v
+      if (seen.has(v)) return v
+      seen.add(v)
+      if (Array.isArray(v)) return v.map(x => cloneNested(x, seen))
+      const proto = Object.getPrototypeOf(v)
+      if (proto !== Object.prototype && proto !== null) return v
+      const out: Record<string, any> = {}
+      for (const [k, val] of Object.entries(v)) out[k] = cloneNested(val, seen)
+      return out
+    }
+    const enc = (v: any) => Buffer.isBuffer(v) || ArrayBuffer.isView(v)
+      ? { b64: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') }
+      : cloneNested(v)
     post({ type: 'http', id, url, method, timeout, headers, body: enc(body), form: enc(form), formData: enc(formData) })
     return () => {
       if (done) return

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { api, on } from './api'
 import logo from './assets/logo.svg'
 import Icon from './components/Icon.vue'
@@ -15,7 +15,7 @@ import { addSearchHistory, clearSearchHistory, initSearchHistory, searchHistory 
 import { next, player, playList, prev, toggle } from './player'
 import { settings } from './settings'
 import { installUpdate, update } from './update'
-import { back, confirmDialog, forward, go, openImport, openMenu, promptDialog, router, toast } from './ui'
+import { back, closeDialog, closeMenu, confirmDialog, dialog, forward, go, importDialog, listPicker, menu, openImport, openMenu, promptDialog, router, sheet, toast } from './ui'
 import Boards from './views/Boards.vue'
 import Daily from './views/Daily.vue'
 import Discover from './views/Discover.vue'
@@ -106,9 +106,31 @@ const listMenu = (e: MouseEvent, list: MyList) => {
 
 // ---------- 快捷键 ----------
 const onKey = (e: KeyboardEvent) => {
+  // 弹窗、菜单、弹出面板打开时，不让空格 / Esc 等快捷键穿透到播放器
+  if (dialog.show || listPicker.show || importDialog.show || menu.show || sheet.show) {
+    if (e.key == 'Escape') {
+      e.preventDefault()
+      if (menu.show) closeMenu()
+      else if (dialog.show) closeDialog(null)
+      else if (listPicker.show) listPicker.show = false
+      else if (importDialog.show) importDialog.show = false
+      else if (sheet.show) sheet.show = ''
+    }
+    return
+  }
   const target = e.target as HTMLElement
   const typing = target.tagName == 'INPUT' || target.tagName == 'TEXTAREA' || target.isContentEditable
-  if (e.ctrlKey && e.key.toLowerCase() == 'f') { e.preventDefault(); searchEl.value?.focus(); searchEl.value?.select(); return }
+  if (e.ctrlKey && e.key.toLowerCase() == 'f') {
+    e.preventDefault()
+    if (player.showNowPlaying) {
+      player.showNowPlaying = false
+      void nextTick(() => { searchEl.value?.focus(); searchEl.value?.select() })
+    } else {
+      searchEl.value?.focus()
+      searchEl.value?.select()
+    }
+    return
+  }
   if (typing) return
   if (e.code == 'Space') { e.preventDefault(); toggle() } else if (e.ctrlKey && e.key == 'ArrowRight') void next()
   else if (e.ctrlKey && e.key == 'ArrowLeft') prev()
@@ -121,16 +143,19 @@ const onKey = (e: KeyboardEvent) => {
 const onMouseNav = (e: MouseEvent) => {
   if (e.button == 3) { e.preventDefault(); back() } else if (e.button == 4) { e.preventDefault(); forward() }
 }
+let offVisible: (() => void) | null = null
 onMounted(async() => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('mouseup', onMouseNav)
   // 窗口最小化 / 收到托盘时，停掉页面上所有循环动画
-  on('win:visible', (v: boolean) => document.documentElement.classList.toggle('win-hidden', !v))
+  offVisible = on('win:visible', (v: boolean) => document.documentElement.classList.toggle('win-hidden', !v))
   await initSearchHistory()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('mouseup', onMouseNav)
+  offVisible?.()
+  clearTimeout(tipTimer)
 })
 </script>
 
@@ -226,7 +251,7 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-item span.ellipsis { flex: 1; min-width: 0; }
 .eq-dot { margin-left: auto; width: 8px; height: 8px; border-radius: 50%; background: linear-gradient(135deg, #12dcd8, #8a46fb); animation: pulse 1.400s ease-in-out infinite; flex: none; }
 .eq-dot.paused { animation: none; opacity: .6; }
-@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(42, 108, 255, 0.5); } 50% { box-shadow: 0 0 0 5px rgba(42, 108, 255, 0); } }
+@keyframes pulse { 0%, 100% { transform: scale(0.85); opacity: 0.7; } 50% { transform: scale(1.2); opacity: 1; } }
 .lists-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 6px 6px 12px; font-size: 12px; color: var(--text3); flex: none; }
 .lists-head .icon-btn { width: 26px; height: 26px; }
 .lists { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; padding: 0 6px; -webkit-app-region: no-drag; }

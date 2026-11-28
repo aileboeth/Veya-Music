@@ -11,25 +11,58 @@ const line = computed(() => player.lyric[player.lyricIndex]?.text ?? '')
 
 let x0 = 0
 let y0 = 0
+let active = false
+let horiz = false
 const dx = ref(0)
 const onStart = (e: TouchEvent) => {
-  x0 = e.touches[0].clientX
-  y0 = e.touches[0].clientY
+  const t = e.touches[0]
+  if (!t) return
+  x0 = t.clientX
+  y0 = t.clientY
+  active = true
+  horiz = false
   dx.value = 0
 }
 const onMove = (e: TouchEvent) => {
-  const d = e.touches[0].clientX - x0
-  if (Math.abs(d) > Math.abs(e.touches[0].clientY - y0)) dx.value = d
+  if (!active) return
+  const t = e.touches[0]
+  if (!t) return
+  const d = t.clientX - x0
+  const dy = Math.abs(t.clientY - y0)
+  if (!horiz) {
+    if (dy > 8 && dy >= Math.abs(d)) {
+      active = false
+      dx.value = 0
+      return
+    }
+    if (Math.abs(d) > 8 && Math.abs(d) > dy) horiz = true
+  }
+  if (horiz) {
+    if (dy > Math.abs(d) * 1.5 && dy > 24) {
+      active = false
+      dx.value = 0
+      return
+    }
+    dx.value = d
+  }
 }
 const onEnd = () => {
-  if (dx.value < -70) void next()
-  else if (dx.value > 70) prev()
+  const dist = active && horiz ? dx.value : 0
+  active = false
+  horiz = false
+  dx.value = 0
+  if (dist < -70) void next()
+  else if (dist > 70) prev()
+}
+const onCancel = () => {
+  active = false
+  horiz = false
   dx.value = 0
 }
 </script>
 
 <template>
-  <div v-if="player.song" class="mini" @touchstart.passive="onStart" @touchmove.passive="onMove" @touchend="onEnd" @click="player.showNowPlaying = true">
+  <div v-if="player.song" class="mini" @touchstart.passive="onStart" @touchmove.passive="onMove" @touchend="onEnd" @touchcancel="onCancel" @click="player.showNowPlaying = true">
     <div class="inner" :style="{ transform: dx ? `translateX(${dx * 0.5}px)` : '', opacity: dx ? Math.max(0.4, 1 - Math.abs(dx) / 220) : 1 }">
       <Cover class="cv" :class="{ spin: player.playing }" :src="player.cover" :text="player.song.name" :size="42" :radius="21" />
       <div class="meta">
@@ -37,12 +70,12 @@ const onEnd = () => {
         <div class="sub ellipsis">{{ line || (player.loading ? '加载中…' : player.source?.name ?? '') }}</div>
       </div>
     </div>
-    <button class="play" @click.stop="toggle">
+    <button class="play" @touchstart.stop @click.stop="toggle">
       <svg viewBox="0 0 40 40" class="ring"><circle cx="20" cy="20" r="17" class="track" /><circle cx="20" cy="20" r="17" class="bar" :style="{ strokeDasharray: C, strokeDashoffset: C * (1 - progress) }" /></svg>
       <span v-if="player.loading" class="spinner" />
       <Icon v-else :name="player.playing ? 'pause' : 'play'" :size="18" />
     </button>
-    <button class="icon-btn q" @click.stop="player.showQueue = true"><Icon name="queue" :size="22" /></button>
+    <button class="icon-btn q" @touchstart.stop @click.stop="player.showQueue = true"><Icon name="queue" :size="22" /></button>
   </div>
 </template>
 

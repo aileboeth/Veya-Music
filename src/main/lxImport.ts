@@ -8,7 +8,12 @@ import { normSong } from './music'
 
 const toVeyaSong = (m: any) => {
   if (!m || m.source == 'local') return null
-  const meta = typeof m.meta == 'string' ? JSON.parse(m.meta) : (m.meta ?? {})
+  let meta: any = {}
+  if (typeof m.meta == 'string') {
+    try { meta = JSON.parse(m.meta) ?? {} } catch { return null }
+  } else if (m.meta && typeof m.meta == 'object') {
+    meta = m.meta
+  }
   const song: any = {
     name: m.name,
     singer: m.singer,
@@ -109,6 +114,6 @@ export const parseLxBuffer = (buf: Buffer): ImportedList[] => {
     source: l.source,
     sourceListId: l.sourceListId,
     // 旧版文件里的歌曲没有 meta 字段，本身就是 Veya 使用的格式
-    songs: l.list.map((m: any) => m?.meta ? toVeyaSong(m) : normSong(m)).filter(Boolean),
+    songs: l.list.map((m: any) => !m || m.source == 'local' ? null : (m.meta ? toVeyaSong(m) : normSong(m))).filter(Boolean),
   }))
 }

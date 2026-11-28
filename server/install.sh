@@ -2,7 +2,7 @@
 # Veya Sync 一键安装 / 更新 / 卸载
 #
 #   安装:  curl -fsSL https://github.com/aileboeth/Veya-Music/releases/latest/download/veya-sync-install.sh | bash
-#   国内:  curl -fsSL http://8.217.135.233:9999/https://github.com/aileboeth/Veya-Music/releases/latest/download/veya-sync-install.sh | bash
+#   国内:  curl -fsSL https://p.jackyu.cn/https://github.com/aileboeth/Veya-Music/releases/latest/download/veya-sync-install.sh | bash
 #   更新:  veya-sync update        配对码: veya-sync info        卸载: veya-sync uninstall [--purge]
 #
 # 选项: --port 7650   --url https://地址   --behind-proxy（放在 Nginx / 1Panel / Cloudflare 后面）
@@ -44,6 +44,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ -n "$MIRROR" ]; then
+  case "$MIRROR" in */) ;; *) MIRROR="$MIRROR/" ;; esac
+fi
+
 # ---------- 安装位置 ----------
 if [ "$(id -u)" -ne 0 ] && [ "$USER_INSTALL" -eq 0 ]; then
   # 已经装在自己目录里的，更新/卸载时继续用那里
@@ -55,11 +59,20 @@ if [ "$(id -u)" -ne 0 ] && [ "$USER_INSTALL" -eq 0 ]; then
     if [ -f "${BASH_SOURCE[0]:-}" ]; then
       cp "${BASH_SOURCE[0]}" "$TMP_SELF"
     else
-      # 通过管道运行（curl | bash）时没有脚本文件：重新下载一份给 sudo 用
+      # 通过管道运行（curl | bash）时没有脚本文件：优先走 HTTPS 重新下载一份给 sudo 用
       src="https://github.com/$REPO/releases/latest/download/veya-sync-install.sh"
-      curl -fsSL --connect-timeout 6 --max-time 30 -o "$TMP_SELF" "${MIRROR}$src" 2>/dev/null ||
-        curl -fsSL --connect-timeout 6 --max-time 30 -o "$TMP_SELF" "${MIRRORS[1]}$src" ||
-        die "无法重新下载安装脚本，请切换到 root（su -）后再运行"
+      dl_ok=0
+      if [ -n "$MIRROR" ]; then
+        curl -fsSL --connect-timeout 6 --max-time 30 -o "$TMP_SELF" "${MIRROR}$src" 2>/dev/null && dl_ok=1 || true
+      else
+        for p in "" "${MIRRORS[@]}"; do
+          case "$p" in http://*) warn "HTTPS 源不可用，回退到明文 HTTP 镜像 $p" ;; esac
+          if curl -fsSL --connect-timeout 6 --max-time 30 -o "$TMP_SELF" "${p}$src" 2>/dev/null; then
+            dl_ok=1; break
+          fi
+        done
+      fi
+      [ "$dl_ok" -eq 1 ] || die "无法重新下载安装脚本，请切换到 root（su -）后再运行"
     fi
     exec sudo -E bash "$TMP_SELF" "${ORIG_ARGS[@]}" --self-tmp
   else
@@ -123,13 +136,32 @@ pick_source() {
 TMPD=""
 trap '[ -z "$TMPD" ] || rm -rf "$TMPD"' EXIT
 
+fetch_https_preferred() { # fetch_https_preferred <相对文件名> <保存到>
+  local rel="$1" out="$2" m
+  if [ -z "$PREFIX" ] || [[ "$PREFIX" == https://* ]]; then
+    fetch "${PREFIX}$BASE_PATH/$rel" "$out" && return 0
+    return 1
+  fi
+  if curl -fsSL --connect-timeout 6 --max-time 15 -o "$out" "$BASE_PATH/$rel" 2>/dev/null; then
+    return 0
+  fi
+  for m in "${MIRRORS[@]}"; do
+    [[ "$m" == https://* ]] || continue
+    if curl -fsSL --connect-timeout 6 --max-time 20 -o "$out" "${m}$BASE_PATH/$rel" 2>/dev/null; then
+      return 0
+    fi
+  done
+  warn "无法通过 HTTPS 获取 $rel，回退到明文 HTTP 镜像 ${PREFIX}"
+  fetch "${PREFIX}$BASE_PATH/$rel" "$out"
+}
+
 download_binary() {
   pick_source
   TMPD="$(mktemp -d)"
   local tmp="$TMPD"
   local name="veya-sync-linux-$ARCH"
   say "下载 $name ${PREFIX:+（经由 $PREFIX）}"
-  fetch "${PREFIX}$BASE_PATH/veya-sync-SHA256SUMS.txt" "$tmp/sums"
+  fetch_https_preferred "veya-sync-SHA256SUMS.txt" "$tmp/sums"
   fetch "${PREFIX}$BASE_PATH/$name" "$tmp/$name"
   local want; want="$(awk -v n="$name" '{ f=$2; sub(/^\*/, "", f); if (f == n) print $1 }' "$tmp/sums")"
   [ -n "$want" ] || die "校验文件里没有 $name"
@@ -142,7 +174,7 @@ download_binary() {
   if [ -f "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$DIR/install.sh" ]; then
     cp -f "${BASH_SOURCE[0]}" "$DIR/install.sh" 2>/dev/null || true
   else
-    fetch "${PREFIX}$BASE_PATH/veya-sync-install.sh" "$DIR/install.sh.new" && mv -f "$DIR/install.sh.new" "$DIR/install.sh" || true
+    fetch_https_preferred "veya-sync-install.sh" "$DIR/install.sh.new" && mv -f "$DIR/install.sh.new" "$DIR/install.sh" || true
   fi
   chmod 755 "$DIR/install.sh" 2>/dev/null || true
   rm -rf "$tmp"; TMPD=""
@@ -307,6 +339,7 @@ do_install() {
   else
     echo "  反向代理设置（Nginx / 1Panel / OpenResty）: 把 $URL 转发到 http://$listen，并开启 WebSocket："
     echo "    proxy_http_version 1.1; proxy_set_header Upgrade \$http_upgrade; proxy_set_header Connection \"upgrade\";"
+    echo "    proxy_set_header X-Real-IP \$remote_addr; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header CF-Connecting-IP \"\";"
     echo "    proxy_read_timeout 3600s; client_max_body_size 100m;"
   fi
   echo "  常用命令: veya-sync info（配对码）  veya-sync update（更新）  veya-sync uninstall（卸载）"

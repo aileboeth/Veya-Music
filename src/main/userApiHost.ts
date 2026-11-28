@@ -58,12 +58,22 @@ export const createHost = (meta: HostMeta, script: string, proxy: { host: string
     win.webContents.on(eventName as any, (event: Electron.Event) => { event.preventDefault() })
   }
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  win.on('closed', () => {
+  let closed = false
+  const notifyClosed = () => {
+    if (closed) return
+    closed = true
     byWc.delete(wcId)
     ev.onClosed()
+  }
+  win.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[userApi] render-process-gone', meta.name, details.reason, details.exitCode)
+    byWc.delete(wcId)
+    if (!win.isDestroyed()) win.destroy()
+    notifyClosed()
   })
+  win.on('closed', notifyClosed)
   win.loadURL('data:text/html;charset=UTF-8,' + encodeURIComponent(HTML)).then(() => {
-    win.webContents.send('userApi:initEnv', { ...meta, script, proxy })
+    if (!win.isDestroyed()) win.webContents.send('userApi:initEnv', { ...meta, script, proxy })
   }).catch(err => ev.onInit(false, String(err?.message ?? err)))
   return {
     send: msg => { if (!win.isDestroyed()) win.webContents.send('userApi:request', msg) },

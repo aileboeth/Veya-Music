@@ -36,7 +36,7 @@ const HOSTS: Array<[RegExp, string]> = [
 /** 从分享文字里取出链接并判断是哪个平台 */
 export const detect = (input: string, hint = '') => {
   const text = String(input ?? '').trim()
-  const url = /https?:\/\/[^\s"'<>，。；！、（）【】《》]+/i.exec(text)?.[0].replace(/[)\]}.,;!]+$/, '') ?? ''
+  const url = /https?:\/\/[^\s"'<>`“”‘’—…·\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/i.exec(text)?.[0].replace(/[)\]}.,;!]+$/, '') ?? ''
   if (url) {
     let host = ''
     try { host = new URL(url).hostname.toLowerCase() } catch {}
@@ -120,8 +120,7 @@ const qsSong = (t: QishuiTrack) => ({
   source: 'qs', songmid: t.id, vid: t.vid, name: t.name, singer: t.singer, albumName: t.albumName, interval: t.interval, img: t.img || null, types: [], _types: {},
 })
 
-const matchAll = async(songs: Array<PlainSong & Partial<QishuiTrack>>, onProgress: (p: ImportProgress) => void) => {
-  const job = ++jobId
+const matchAll = async(songs: Array<PlainSong & Partial<QishuiTrack>>, onProgress: (p: ImportProgress) => void, job = ++jobId) => {
   const found: Array<any | null> = new Array(songs.length).fill(null)
   let next = 0
   let done = 0
@@ -157,8 +156,13 @@ export const importPlaylist = async(input: string, hint = '', onProgress: (p: Im
     return { ...base, name: '导入的歌单', songs: r.songs, total: plain.length, missing: r.missing }
   }
   if (d.platform == 'qs') {
-    const list = await fetchPlaylist(d.url)
-    const r = await matchAll(list.songs, onProgress)
+    const job = ++jobId
+    const list = await fetchPlaylist(d.url).catch(err => {
+      if (job != jobId) throw new Error('已取消导入')
+      throw err
+    })
+    if (job != jobId) throw new Error('已取消导入')
+    const r = await matchAll(list.songs, onProgress, job)
     return { ...base, name: list.name, songs: r.songs, total: list.songs.length, missing: r.missing, qsOnly: r.qsOnly }
   }
 

@@ -94,22 +94,25 @@ export const assignPositions = (ids: string[], old: Map<string, number>): Map<st
 }
 
 /**
- * 按位置值排序；没有位置值的项（本地新加、还没同步过的）跟在它原来前面那一项后面
+ * 按位置值排序；没有位置值的项（本地新加、还没同步过的）跟在它原来前面那一项后面。
+ * 相同位置值按稳定 id 破平，避免双端并发同位置插入后顺序分歧、反复重排。
  */
-export const sortByPositions = <T>(items: T[], posOf: (item: T) => number | undefined): T[] => {
-  const keyed: Array<{ item: T, p: number, sub: number }> = []
+export const sortByPositions = <T>(items: T[], posOf: (item: T) => number | undefined, keyOf?: (item: T) => string): T[] => {
+  const idOf = keyOf ?? ((item: any) => (typeof item == 'string' ? item : typeof item?.id == 'string' ? item.id : ''))
+  const keyed: Array<{ item: T, p: number, sub: number, id: string }> = []
   let lastP = -Infinity
   let sub = 0
   for (const item of items) {
     const p = posOf(item)
+    const id = idOf(item)
     if (p !== undefined && Number.isFinite(p)) {
       lastP = p
       sub = 0
-      keyed.push({ item, p, sub: 0 })
+      keyed.push({ item, p, sub: 0, id })
     } else {
       sub++
-      keyed.push({ item, p: lastP, sub })
+      keyed.push({ item, p: lastP, sub, id })
     }
   }
-  return keyed.sort((a, b) => a.p - b.p || a.sub - b.sub).map(k => k.item)
+  return keyed.sort((a, b) => (a.p === b.p ? 0 : a.p < b.p ? -1 : 1) || a.sub - b.sub || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(k => k.item)
 }

@@ -155,6 +155,17 @@ const onRowClick = (song: Song, index: number) => {
 }
 const onRowDbl = (index: number) => { if (!manage.value) play(index) }
 watch(() => props.listId, exitManage)
+watch(filtered, rows => {
+  if (!picked.value.size) return
+  const valid = new Set(rows.map(r => r.song.id))
+  let changed = false
+  const next = new Set<string>()
+  for (const id of picked.value) {
+    if (valid.has(id)) next.add(id)
+    else changed = true
+  }
+  if (changed) picked.value = next
+})
 </script>
 
 <template>
@@ -187,7 +198,7 @@ watch(() => props.listId, exitManage)
     <div ref="body" class="body" :style="{ height: filtered.length * ROW_H + 'px' }">
       <div class="rows" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
         <div
-          v-for="(row, i) in visible" :key="row.song.id"
+          v-for="(row, i) in visible" :key="`${row.song.id}-${row.index}`"
           class="song-row" :class="{ playing: player.song?.id == row.song.id, flash: flashId == row.song.id, managing: manage, picked: manage && picked.has(row.song.id) }"
           @click="onRowClick(row.song, row.index)" @dblclick="onRowDbl(row.index)" @contextmenu="onMenu($event, row.song, row.index)"
         >

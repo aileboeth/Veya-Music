@@ -52,21 +52,57 @@ const dragY = ref(0)
 let y0 = 0
 let x0 = 0
 let dragging = false
-const onTouchStart = (e: TouchEvent) => {
-  y0 = e.touches[0].clientY
-  x0 = e.touches[0].clientX
-  dragging = true
+let locked = false
+const onTouchStart = (e: TouchEvent, fromHeader = false) => {
+  const t = e.touches[0]
+  if (!t) return
+  y0 = t.clientY
+  x0 = t.clientX
+  // 歌词视图下如果列表还能向上滚，不劫持下滑手势
+  dragging = fromHeader || view.value != 'lyric' || (lyricEl.value?.scrollTop ?? 0) <= 0
+  locked = false
+  dragY.value = 0
 }
 const onTouchMove = (e: TouchEvent) => {
   if (!dragging) return
-  const dy = e.touches[0].clientY - y0
-  if (dy > 0 && dy > Math.abs(e.touches[0].clientX - x0)) dragY.value = dy
+  const t = e.touches[0]
+  if (!t) return
+  const dy = t.clientY - y0
+  const dx = Math.abs(t.clientX - x0)
+  if (!locked) {
+    if (view.value == 'lyric' && (lyricEl.value?.scrollTop ?? 0) > 0) {
+      dragging = false
+      dragY.value = 0
+      return
+    }
+    if ((dx > 8 && dx >= Math.abs(dy)) || dy < -8) {
+      dragging = false
+      dragY.value = 0
+      return
+    }
+    if (dy > 8 && dy > dx) locked = true
+  }
+  if (locked) dragY.value = dy > 0 ? dy : 0
 }
 const onTouchEnd = () => {
+  const shouldClose = dragging && locked && dragY.value > 120
   dragging = false
-  if (dragY.value > 120) player.showNowPlaying = false
+  locked = false
+  dragY.value = 0
+  if (shouldClose) player.showNowPlaying = false
+}
+const onTouchCancel = () => {
+  dragging = false
+  locked = false
   dragY.value = 0
 }
+watch(() => player.showNowPlaying, v => { if (!v) onTouchCancel() })
+
+const bgStyle = computed(() => {
+  if (!player.cover) return {}
+  const u = thumb(player.cover, 300).replace(/["\\\r\n]/g, encodeURIComponent)
+  return { backgroundImage: `url("${u}")` }
+})
 
 const MODE_SHORT: Record<string, string> = { order: '顺序', loop: '循环', shuffle: '随机', single: '单曲' }
 const openMode = (e: MouseEvent) => openMenu(e, playModes.map(m => ({
@@ -106,18 +142,18 @@ const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id !=
 <template>
   <Transition name="up">
     <div v-if="player.showNowPlaying && player.song" class="mnp" :style="dragY ? { transform: `translateY(${dragY}px)`, transition: 'none' } : {}">
-      <div class="bg" :style="player.cover ? { backgroundImage: `url(${thumb(player.cover, 300)})` } : {}" />
+      <div class="bg" :style="bgStyle" />
       <div class="scrim" />
       <div class="orb a" /><div class="orb b" />
       <div class="sheet" />
 
-      <header @touchstart.passive="onTouchStart" @touchmove.passive="onTouchMove" @touchend="onTouchEnd">
+      <header @touchstart.passive="onTouchStart($event, true)" @touchmove.passive="onTouchMove" @touchend="onTouchEnd" @touchcancel="onTouchCancel">
         <button class="icon-btn" @click="player.showNowPlaying = false"><Icon name="down" :size="26" /></button>
         <button class="from ellipsis" @click="locate">{{ player.source ? (player.radio ? '电台 · ' : '来自 · ') + player.source.name : '正在播放' }}</button>
         <button class="icon-btn" @click="more"><Icon name="more" :size="22" /></button>
       </header>
 
-      <div class="stage" @touchstart.passive="onTouchStart" @touchmove.passive="onTouchMove" @touchend="onTouchEnd">
+      <div class="stage" @touchstart.passive="onTouchStart($event, false)" @touchmove.passive="onTouchMove" @touchend="onTouchEnd" @touchcancel="onTouchCancel">
         <div v-if="view == 'cover'" class="cover-view" @click="view = 'lyric'">
           <Cover class="big" :class="{ playing: player.playing }" :src="player.cover" :text="player.song.name" :size="320" :radius="26" :px="500" />
           <div class="mini-lyric">
@@ -179,7 +215,7 @@ const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id !=
 <style scoped>
 .mnp {
   position: fixed; inset: 0; z-index: 60; overflow: hidden; display: flex; flex-direction: column;
-  padding: var(--safe-top, 0px) 0 calc(var(--safe-bottom, 0px) + 10px);
+  padding: var(--safe-top, 0px) var(--inset-right, 0px) calc(var(--safe-bottom, 0px) + 10px) var(--inset-left, 0px);
   --text: #fff; --text2: rgba(255, 255, 255, 0.76); --text3: rgba(255, 255, 255, 0.52);
   --hover: rgba(255, 255, 255, 0.1); --card: rgba(255, 255, 255, 0.13); --border: rgba(255, 255, 255, 0.22);
   color: var(--text); background: linear-gradient(160deg, #1b2b4d, #3b2558);
@@ -242,4 +278,35 @@ header .icon-btn { width: 44px; height: 44px; color: var(--text); }
 .up-enter-active, .up-leave-active { transition: transform .32s cubic-bezier(.2, .8, .2, 1); }
 .up-enter-from, .up-leave-to { transform: translateY(100%); }
 html.win-hidden .orb, html.win-hidden .big { animation-play-state: paused !important; }
+
+@media (max-height: 600px) {
+  .mnp { overflow-y: auto; }
+  .cover-view { gap: 12px; }
+  .big { width: min(60vw, 34vh) !important; height: min(60vw, 34vh) !important; }
+  .mini-lyric { min-height: 44px; }
+  .l1 { font-size: 17px; }
+  .controls { padding: 8px 20px 2px; }
+  .play { width: 62px; height: 62px; }
+  .tools { padding: 8px 14px 0; }
+}
+@media (orientation: landscape) and (max-height: 560px) {
+  .mnp {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto 1fr;
+    align-content: center;
+    overflow-y: auto;
+  }
+  header { grid-column: 1 / -1; grid-row: 1; height: 44px; }
+  .stage { grid-column: 1; grid-row: 2 / 6; min-height: 0; overflow: hidden; }
+  .cover-view { padding: 0 16px; gap: 10px; }
+  .big { width: min(34vw, 48vh) !important; height: min(34vw, 48vh) !important; }
+  .info { grid-column: 2; grid-row: 2; padding: 4px 20px 0 8px; }
+  .name { font-size: 19px; }
+  .progress { grid-column: 2; grid-row: 3; padding: 8px 20px 0 8px; }
+  .controls { grid-column: 2; grid-row: 4; padding: 8px 16px 2px 4px; }
+  .controls .icon-btn { width: 44px; height: 44px; }
+  .play { width: 58px; height: 58px; }
+  .tools { grid-column: 2; grid-row: 5; padding: 6px 12px 0 4px; align-items: flex-start; }
+}
 </style>

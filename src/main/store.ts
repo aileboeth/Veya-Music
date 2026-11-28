@@ -34,16 +34,46 @@ export const load = <T = any>(key: string, def: T): T => {
   return value
 }
 
-const flush = (key: string) => {
+const retries = new Map<string, number>()
+
+const flush = (key: string, sync = false) => {
   timers.delete(key)
+  const val = cache.get(key)
+  if (val === undefined) {
+    retries.delete(key)
+    return
+  }
   const file = fileOf(key)
   const tmp = file + '.tmp'
   try {
-    fs.writeFileSync(tmp, JSON.stringify(cache.get(key)))
-    if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak')
-    fs.renameSync(tmp, file)
-  } catch (err) {
-    console.error('[store] 写入失败', file, err)
+    const text = JSON.stringify(val)
+    fs.writeFileSync(tmp, text)
+    if (fs.existsSync(file)) {
+      try {
+        const bakTmp = file + '.bak.tmp'
+        fs.copyFileSync(file, bakTmp)
+        fs.renameSync(bakTmp, file + '.bak')
+      } catch {}
+    }
+    try {
+      fs.renameSync(tmp, file)
+    } catch (err: any) {
+      if (sync && (err?.code == 'EPERM' || err?.code == 'EBUSY' || err?.code == 'EACCES')) {
+        fs.writeFileSync(file, text)
+        try { fs.unlinkSync(tmp) } catch {}
+      } else throw err
+    }
+    retries.delete(key)
+  } catch (err: any) {
+    const code = err?.code
+    const n = retries.get(key) ?? 0
+    if (!sync && (code == 'EPERM' || code == 'EBUSY' || code == 'EACCES') && n < 5) {
+      retries.set(key, n + 1)
+      timers.set(key, setTimeout(() => flush(key), 300 * (n + 1)))
+    } else {
+      retries.delete(key)
+      console.error('[store] 写入失败', file, err)
+    }
   }
 }
 
@@ -57,7 +87,9 @@ export const version = (key: string) => versions.get(key) ?? 0
 export const bumpVersion = (key: string) => { versions.set(key, version(key) + 1) }
 
 export const save = (key: string, value: any, immediate = false) => {
+  if (value === undefined) return
   cache.set(key, value)
+  retries.delete(key)
   try { saveHook(key) } catch (err) { console.error('[store] hook', err) }
   const t = timers.get(key)
   if (t) clearTimeout(t)
@@ -66,8 +98,8 @@ export const save = (key: string, value: any, immediate = false) => {
 }
 
 export const flushAll = () => {
-  for (const [key, t] of timers) {
+  for (const [key, t] of [...timers.entries()]) {
     clearTimeout(t)
-    flush(key)
+    flush(key, true)
   }
 }

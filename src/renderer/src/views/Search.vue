@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, SOURCES, type Song } from '../api'
 import ListCard from '../components/ListCard.vue'
 import ListFilterBar from '../components/ListFilterBar.vue'
@@ -44,13 +44,15 @@ const loadMore = async() => {
   const text = props.params.text
   const st = state.value
   const k = key.value
+  const curType = type.value
+  const curSource = source.value
   if (!text || st.loading || st.done) return
   st.loading = true
   st.error = ''
   const page = st.page + 1
-  const srcs = source.value == 'all' ? SOURCES.map(s => s.id) : [source.value]
-  const method = type.value == 'music' ? 'search.music' : 'songlist.search'
-  const limit = type.value == 'music' ? (source.value == 'all' ? 12 : 30) : (source.value == 'all' ? 8 : 24)
+  const srcs = curSource == 'all' ? SOURCES.map(s => s.id) : [curSource]
+  const method = curType == 'music' ? 'search.music' : 'songlist.search'
+  const limit = curType == 'music' ? (curSource == 'all' ? 12 : 30) : (curSource == 'all' ? 8 : 24)
   try {
     const results = await Promise.all(srcs.map(s => api(method, s, text, page, limit).then(r => r.list as any[]).catch(() => null)))
     if (props.params.text != text) return
@@ -58,12 +60,12 @@ const loadMore = async() => {
     if (!ok.length) throw new Error('搜索失败，请检查网络后重试')
     let seen = seenMap.get(k)
     if (!seen || page == 1) seenMap.set(k, seen = new Set())
-    const fresh = interleave(ok, seen, type.value == 'music' ? normKey : (l: any) => `${l.source}_${l.id}`)
+    const fresh = interleave(ok, seen, curType == 'music' ? normKey : (l: any) => `${l.source}_${l.id}`)
     st.list.push(...fresh)
     st.page = page
     if (!fresh.length || ok.every(l => l.length < limit / 2)) st.done = true
   } catch (err: any) {
-    st.error = err.message
+    if (props.params.text == text) st.error = err.message
   } finally {
     st.loading = false
   }
@@ -85,13 +87,20 @@ onMounted(() => {
 const listFilter = newListFilter()
 const shownLists = computed(() => type.value == 'list' ? applyListFilter(state.value.list, listFilter) : [])
 let autoPages = 0
+let fillTimer: any = null
+const scheduleFillUp = () => {
+  clearTimeout(fillTimer)
+  fillTimer = setTimeout(fillUp, 50)
+}
 const fillUp = () => {
   const st = state.value
   if (type.value != 'list' || !isFiltering(listFilter) || st.loading || st.done || st.error || shownLists.value.length >= 24 || autoPages >= 6) return
   autoPages++
-  void loadMore().then(() => setTimeout(fillUp, 50))
+  void loadMore().then(scheduleFillUp)
 }
-watch(() => [listFilter.sort, listFilter.minPlay, key.value, props.params.text], () => { autoPages = 0; setTimeout(fillUp, 50) })
+watch(() => [listFilter.sort, listFilter.minPlay, key.value, props.params.text], () => { autoPages = 0; scheduleFillUp() })
+watch(() => [state.value.list.length, state.value.loading], ([, loading]) => { if (!loading && isFiltering(listFilter)) scheduleFillUp() })
+onBeforeUnmount(() => clearTimeout(fillTimer))
 
 const queueSource = computed(() => ({ type: 'search', name: `搜索：${props.params.text}`, route: { name: 'search', params: { text: props.params.text } } }))
 const onScroll = (e: Event) => {

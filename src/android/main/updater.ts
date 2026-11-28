@@ -2,7 +2,7 @@
 // 下载 APK（GitHub 连不上时走加速镜像）→ 校验 → 交给系统安装（签名不一致时系统会拒绝，镜像无法替换安装包）
 import { load, save } from '../../main/store'
 import { httpRaw } from '../http'
-import { call, nativeInfo, onNative } from '../native'
+import { N, call, nativeInfo, onNative } from '../native'
 
 export interface UpdateState {
   status: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'none' | 'error' | 'unsupported'
@@ -102,7 +102,7 @@ export const check = async(manual = true) => {
     const r = await call<{ path: string }>('update.download', { urls, sha256: info.sha256, size: info.size })
     apkPath = r.path
     if (state.notes) save('updateNotes', { version: info.version, notes: state.notes }, true)
-    set({ status: 'downloaded', percent: 100 })
+    set({ status: 'downloaded', percent: 100, message: '' })
   } catch (err) {
     if (manual || state.status == 'downloading') set({ status: 'error', message: friendly(err) })
     else set({ status: 'idle' })
@@ -112,5 +112,17 @@ export const check = async(manual = true) => {
 
 export const install = () => {
   if (state.status != 'downloaded' || !apkPath) return
-  void call('update.install', { path: apkPath }).catch(err => set({ status: 'error', message: String(err?.message ?? err) }))
+  void call('update.install', { path: apkPath }).then(
+    () => { if (state.message) set({ message: '' }) },
+    err => {
+      const msg = String(err?.message ?? err)
+      if (msg.startsWith('NEED_PERMISSION:')) {
+        const text = msg.slice('NEED_PERMISSION:'.length)
+        try { N.toast(text) } catch {}
+        set({ status: 'downloaded', message: text })
+        return
+      }
+      set({ status: 'error', message: msg })
+    },
+  )
 }

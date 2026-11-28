@@ -14,7 +14,11 @@ html.mobile .section-title { font-size: 17px; margin: 24px 0 12px; }
 html.mobile .card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 10px; }
 html.mobile .btn { height: 38px; border-radius: 19px; }
 html.mobile .btn.small { height: 32px; }
-html.mobile .icon-btn:hover, html.mobile .btn:hover, html.mobile .chip:hover { background: inherit; box-shadow: none; }
+html.mobile .icon-btn:hover { background: none; }
+html.mobile .btn:not(.primary):hover { background: var(--card); box-shadow: none; }
+html.mobile .btn.primary:hover { filter: none; }
+html.mobile .chip:not(.on):hover { background: var(--card); color: var(--text2); }
+html.mobile .chip.on:hover { background: var(--active); color: var(--accent); }
 html.mobile .tabs { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
 html.mobile .tabs button { height: 32px; flex: none; }
 html.mobile .empty { padding: 40px 16px; }

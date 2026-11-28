@@ -73,12 +73,20 @@ func OpenStore(dir string) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) openJournalLocked() error {
+	if s.journal != nil {
+		return nil
+	}
+	f, err := os.OpenFile(s.journalPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	s.journal = f
+	return nil
+}
+
 // compact 把当前所有记录按版本号顺序重写成新日志（原子替换），然后以追加方式打开
 func (s *Store) compact() error {
-	if s.journal != nil {
-		s.journal.Close()
-		s.journal = nil
-	}
 	tmp := s.journalPath() + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -86,25 +94,49 @@ func (s *Store) compact() error {
 	}
 	w := bufio.NewWriterSize(f, 1<<20)
 	for _, rec := range s.sortedLocked() {
-		b, _ := json.Marshal(rec)
-		w.Write(b)
-		w.WriteByte('\n')
+		b, err := json.Marshal(rec)
+		if err != nil {
+			f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if _, err := w.Write(b); err != nil {
+			f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := w.WriteByte('\n'); err != nil {
+			f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
 	}
 	if err := w.Flush(); err != nil {
 		f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Windows 要求先关掉旧句柄再覆盖原文件；若 Rename 失败则尽量重新打开原日志，避免 s.journal 停留在 nil
+	if s.journal != nil {
+		_ = s.journal.Close()
+		s.journal = nil
+	}
 	if err := os.Rename(tmp, s.journalPath()); err != nil {
+		_ = os.Remove(tmp)
+		_ = s.openJournalLocked()
 		return err
 	}
 	s.stale = 0
-	s.journal, err = os.OpenFile(s.journalPath(), os.O_APPEND|os.O_WRONLY, 0o600)
-	return err
+	return s.openJournalLocked()
 }
 
 func (s *Store) sortedLocked() []*Record {
@@ -156,32 +188,59 @@ func (s *Store) Put(device string, recs []Record) (int, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var buf bytes.Buffer
+	staged := make(map[string]*Record)
+	nextRev := s.rev
+	staleDelta := 0
 	accepted := 0
 	for i := range recs {
 		in := recs[i]
-		ex := s.recs[in.K]
+		ex, ok := staged[in.K]
+		if !ok {
+			ex = s.recs[in.K]
+		}
 		if !newer(&in, ex) {
 			continue
 		}
 		if ex != nil {
-			s.stale++
+			staleDelta++
 		}
-		s.rev++
-		in.R = s.rev
+		nextRev++
+		in.R = nextRev
 		cp := in
-		s.recs[in.K] = &cp
-		b, _ := json.Marshal(&cp)
+		b, err := json.Marshal(&cp)
+		if err != nil {
+			return 0, 0, err
+		}
+		staged[in.K] = &cp
 		buf.Write(b)
 		buf.WriteByte('\n')
 		accepted++
 	}
 	if accepted > 0 {
+		if err := s.openJournalLocked(); err != nil {
+			return 0, 0, err
+		}
+		var prevSize int64 = -1
+		if fi, err := s.journal.Stat(); err == nil {
+			prevSize = fi.Size()
+		}
 		if _, err := s.journal.Write(buf.Bytes()); err != nil {
+			if prevSize >= 0 {
+				_ = s.journal.Truncate(prevSize)
+			}
 			return 0, 0, err
 		}
 		if err := s.journal.Sync(); err != nil {
+			if prevSize >= 0 {
+				_ = s.journal.Truncate(prevSize)
+			}
 			return 0, 0, err
 		}
+		for k, v := range staged {
+			s.recs[k] = v
+		}
+		s.rev = nextRev
+		s.stale += staleDelta
 		if s.stale > 2000 && s.stale > len(s.recs) {
 			if err := s.compact(); err != nil {
 				return accepted, s.rev, err
@@ -192,7 +251,7 @@ func (s *Store) Put(device string, recs []Record) (int, int64, error) {
 }
 
 // Since 返回版本号大于 since 的记录（按版本号排序），单次最多约 maxBytes 字节。
-// skipDevice 非空时跳过这台设备自己写入的记录（它本地已经有了）。
+// skipDevice 非空且 since > 0（增量拉取）时跳过这台设备自己写入的记录；since == 0 全量拉取时保留本机记录。
 // 返回值：记录、本页最后一条的版本号（客户端下次从这里继续）、是否还有更多
 func (s *Store) Since(since int64, skipDevice string, maxBytes int) ([]*Record, int64, bool) {
 	s.mu.RLock()
@@ -212,7 +271,7 @@ func (s *Store) Since(since int64, skipDevice string, maxBytes int) ([]*Record, 
 			return out, last, i < len(all)
 		}
 		last = r.R
-		if skipDevice != "" && r.D == skipDevice {
+		if since > 0 && skipDevice != "" && r.D == skipDevice {
 			continue
 		}
 		out = append(out, r)

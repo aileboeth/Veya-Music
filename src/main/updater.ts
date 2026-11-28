@@ -117,10 +117,8 @@ export const initUpdater = (onState: (s: UpdateState) => void, onBeforeInstall: 
     else set({ status: 'idle', message: '' })
   })
 
-  if (load<any>('settings', {}).autoUpdate !== false) {
-    setTimeout(() => void check(false), 12_000)
-    setInterval(() => { if (load<any>('settings', {}).autoUpdate !== false) void check(false) }, 6 * 3600_000)
-  }
+  if (load<any>('settings', {}).autoUpdate !== false) setTimeout(() => void check(false), 12_000)
+  setInterval(() => { if (load<any>('settings', {}).autoUpdate !== false) void check(false) }, 6 * 3600_000)
 }
 
 export const getState = () => ({ ...state })
@@ -133,7 +131,7 @@ export const savedNotes = (version: string) => {
 
 export const check = async(isManual = true) => {
   if (!enabled) return getState()
-  if (state.status == 'checking' || state.status == 'downloading' || state.status == 'downloaded') return getState()
+  if (state.status == 'checking' || state.status == 'available' || state.status == 'downloading' || state.status == 'downloaded') return getState()
   manual = isManual
   try {
     const result = await autoUpdater.checkForUpdates()

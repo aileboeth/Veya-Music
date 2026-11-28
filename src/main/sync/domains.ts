@@ -8,6 +8,7 @@
 //   H                          搜索历史        Y   每日推荐（同一天各设备看到同一份）
 //   G/<设置项>                 设置（只同步和设备无关的几项）
 //   U/<音源id>  X/<音源id>     音源脚本的信息 / 脚本内容
+import crypto from 'crypto'
 import { load, save } from '../store'
 import * as userApi from '../userApi'
 import { assignPositions, dec, enc, hashOf, sortByPositions } from './util'
@@ -36,10 +37,16 @@ export interface Domain {
 }
 
 const isObj = (v: any) => v && typeof v == 'object' && !Array.isArray(v)
+const shortHash = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 24)
+/** 超长键段折为 #<sha256>（encodeURIComponent 永不输出裸 #，不会与正常键冲突），确保记录键不超过服务端 512 字节上限 */
+const safePart = (raw: string, maxLen: number) => {
+  const e = enc(raw)
+  return e.length <= maxLen ? e : `#${shortHash(raw)}`
+}
 
 // ---------------- 歌单 ----------------
-const listKey = (id: string) => `L/${enc(id)}`
-const songKey = (listId: string, songId: string) => `S/${enc(listId)}/${enc(songId)}`
+const listKey = (id: string) => `L/${safePart(id, 240)}`
+const songKey = (listId: string, songId: string) => `S/${safePart(listId, 240)}/${safePart(songId, 240)}`
 
 const lists: Domain = {
   id: 'lists',
@@ -52,7 +59,10 @@ const lists: Domain = {
     const valid = all.filter(l => l && typeof l.id == 'string')
     const lp = assignPositions(valid.map(l => l.id), new Map(valid.map(l => [l.id, ctx.pos(listKey(l.id))]).filter(([, p]) => p !== undefined) as Array<[string, number]>))
     for (const l of valid) {
-      out.set(listKey(l.id), { v: { n: String(l.name ?? ''), c: l.createdAt ?? 0, src: l.source || undefined, sid: l.sourceListId || undefined, rm: l.removed?.length ? l.removed : undefined, p: lp.get(l.id) } })
+      const lk = listKey(l.id)
+      const listVal: any = { n: String(l.name ?? ''), c: l.createdAt ?? 0, src: l.source || undefined, sid: l.sourceListId || undefined, rm: l.removed?.length ? l.removed : undefined, p: lp.get(l.id) }
+      if (lk.startsWith('L/#')) listVal.id = l.id
+      out.set(lk, { v: listVal })
       const seen = new Set<string>()
       const songs = (l.songs ?? []).filter((s: any) => s?.id && !seen.has(s.id) && seen.add(s.id))
       const ids = songs.map((s: any) => s.id as string)
@@ -79,11 +89,14 @@ const lists: Domain = {
     const sorted = [...changes].sort((a, b) => (a.k[0] == 'L' ? 0 : 1) - (b.k[0] == 'L' ? 0 : 1))
     for (const { k, v } of sorted) {
       if (k.startsWith('L/')) {
-        const id = dec(k.slice(2))
+        const part = k.slice(2)
         if (v == null) {
-          if (id != 'love' && byId.delete(id)) reorder = true
+          const id = part.startsWith('#') ? [...byId.keys()].find(lid => listKey(lid) == k) : dec(part)
+          if (id && id != 'love' && byId.delete(id)) reorder = true
           continue
         }
+        const id = part.startsWith('#') ? (typeof v.id == 'string' ? v.id : '') : dec(part)
+        if (!id) continue
         let l = byId.get(id)
         if (!l) {
           l = { id, name: '', songs: [] }
@@ -100,15 +113,22 @@ const lists: Domain = {
         else delete l.removed
         reorder = true
       } else if (k.startsWith('S/')) {
-        const [lidEnc, sidEnc] = k.slice(2).split('/')
-        const l = byId.get(dec(lidEnc))
+        const [lidPart, sidPart] = k.slice(2).split('/')
+        if (!lidPart || !sidPart) continue
+        const l = lidPart.startsWith('#')
+          ? [...byId.values()].find(x => safePart(x.id, 240) == lidPart)
+          : byId.get(dec(lidPart))
         if (!l) continue
-        const sid = dec(sidEnc)
         l.songs ??= []
-        const idx = l.songs.findIndex((s: any) => s.id == sid)
         if (v == null) {
+          const idx = sidPart.startsWith('#')
+            ? l.songs.findIndex((s: any) => safePart(s.id, 240) == sidPart)
+            : l.songs.findIndex((s: any) => s.id == dec(sidPart))
           if (idx > -1) l.songs.splice(idx, 1)
         } else if (isObj(v.s)) {
+          const sid = sidPart.startsWith('#') ? (typeof v.s.id == 'string' ? v.s.id : '') : dec(sidPart)
+          if (!sid) continue
+          const idx = l.songs.findIndex((s: any) => s.id == sid)
           const song = { ...v.s, id: sid }
           if (idx > -1) l.songs[idx] = song
           else l.songs.push(song)
@@ -130,6 +150,7 @@ const lists: Domain = {
 }
 
 // ---------------- 听歌统计 ----------------
+const statsKey = (device: string, id: string) => `T/${enc(device)}/${safePart(id, 440)}`
 const stats: Domain = {
   id: 'stats',
   group: 'history',
@@ -138,7 +159,11 @@ const stats: Domain = {
   project(ctx) {
     const out = new Map<string, ProjEntry>()
     const st = load<any>('stats', { songs: {}, recent: [] })
-    for (const [id, s] of Object.entries<any>(st?.songs ?? {})) out.set(`T/${enc(ctx.device)}/${enc(id)}`, { v: s })
+    for (const [id, s] of Object.entries<any>(st?.songs ?? {})) {
+      const k = statsKey(ctx.device, id)
+      const v = k.includes('/#') && isObj(s) && !s.id ? { ...s, id } : s
+      out.set(k, { v })
+    }
     return out
   },
   owns: (ctx, k) => k.startsWith(`T/${enc(ctx.device)}/`),
@@ -146,18 +171,23 @@ const stats: Domain = {
     const remote = load<Record<string, Record<string, any>>>('statsRemote', {}) ?? {}
     let own: any = null
     for (const { k, v } of changes) {
-      const [devEnc, idEnc] = k.slice(2).split('/')
+      const [devEnc, idPart] = k.slice(2).split('/')
+      if (!devEnc || !idPart) continue
       const dev = dec(devEnc)
-      const id = dec(idEnc)
+      const id = idPart.startsWith('#') ? (typeof v?.id == 'string' ? v.id : '') : dec(idPart)
       if (dev == ctx.device) {
         // 自己以前写的记录（例如重装后用同一个设备 id）：本地没有的才补回来
         own ??= load<any>('stats', { songs: {}, recent: [] })
-        if (v && !own.songs[id]) own.songs[id] = v
+        if (v && id && !own.songs[id]) own.songs[id] = v
         continue
       }
       if (v == null) {
-        if (remote[dev]) delete remote[dev][id]
-      } else (remote[dev] ??= {})[id] = v
+        if (remote[dev]) {
+          if (idPart.startsWith('#')) {
+            for (const rid of Object.keys(remote[dev])) if (safePart(rid, 440) == idPart) delete remote[dev][rid]
+          } else delete remote[dev][id]
+        }
+      } else if (id) (remote[dev] ??= {})[id] = v
     }
     save('statsRemote', remote)
     if (own) save('stats', own)
@@ -166,6 +196,8 @@ const stats: Domain = {
 }
 
 // ---------------- 不喜欢 / 搜索历史 / 每日推荐 ----------------
+const dislikeSongKey = (id: string) => `D/${safePart(id, 500)}`
+const dislikeSingerKey = (name: string) => `DS/${safePart(name, 500)}`
 const dislikes: Domain = {
   id: 'dislikes',
   group: 'history',
@@ -174,8 +206,16 @@ const dislikes: Domain = {
   project() {
     const out = new Map<string, ProjEntry>()
     const d = load<any>('dislikes', { songs: {}, singers: [] }) ?? {}
-    for (const [id, info] of Object.entries<any>(d.songs ?? {})) out.set(`D/${enc(id)}`, { v: isObj(info) ? info : { id } })
-    for (const name of d.singers ?? []) if (name) out.set(`DS/${enc(name)}`, { v: 1 })
+    for (const [id, info] of Object.entries<any>(d.songs ?? {})) {
+      const k = dislikeSongKey(id)
+      const v = isObj(info) ? (k.startsWith('D/#') && !info.id ? { ...info, id } : info) : { id }
+      out.set(k, { v })
+    }
+    for (const name of d.singers ?? []) {
+      if (!name) continue
+      const k = dislikeSingerKey(name)
+      out.set(k, { v: k.startsWith('DS/#') ? { n: name } : 1 })
+    }
     return out
   },
   apply(_ctx, changes) {
@@ -184,13 +224,30 @@ const dislikes: Domain = {
     d.singers ??= []
     for (const { k, v } of changes) {
       if (k.startsWith('DS/')) {
-        const name = dec(k.slice(3))
-        d.singers = d.singers.filter((s: string) => s != name)
-        if (v != null) d.singers.push(name)
+        const part = k.slice(3)
+        if (v == null) {
+          if (part.startsWith('#')) d.singers = d.singers.filter((s: string) => dislikeSingerKey(s) != k)
+          else {
+            const name = dec(part)
+            d.singers = d.singers.filter((s: string) => s != name)
+          }
+        } else {
+          const name = isObj(v) && typeof v.n == 'string' ? v.n : (part.startsWith('#') ? '' : dec(part))
+          if (!name) continue
+          d.singers = d.singers.filter((s: string) => s != name && dislikeSingerKey(s) != k)
+          d.singers.push(name)
+        }
       } else {
-        const id = dec(k.slice(2))
-        if (v == null) delete d.songs[id]
-        else d.songs[id] = v
+        const part = k.slice(2)
+        if (v == null) {
+          if (part.startsWith('#')) {
+            for (const sid of Object.keys(d.songs)) if (dislikeSongKey(sid) == k) delete d.songs[sid]
+          } else delete d.songs[dec(part)]
+        } else {
+          const id = part.startsWith('#') ? (typeof v?.id == 'string' ? v.id : '') : dec(part)
+          if (!id) continue
+          d.songs[id] = v
+        }
       }
     }
     save('dislikes', d)
@@ -263,6 +320,8 @@ const sourcesDomain: Domain = {
   project(ctx) {
     const out = new Map<string, ProjEntry>()
     const list = userApi.getList()
+    const alive = new Set(list.map(m => m.id))
+    for (const id of scriptCache.keys()) if (!alive.has(id)) scriptCache.delete(id)
     const pos = assignPositions(list.map(m => m.id), new Map(list.map(m => [m.id, ctx.pos(`U/${enc(m.id)}`)]).filter(([, p]) => p !== undefined) as Array<[string, number]>))
     for (const m of list) {
       const file = userApi.scriptFileInfo(m.id)
@@ -289,7 +348,10 @@ const sourcesDomain: Domain = {
       const id = dec(k.slice(2))
       if (!/^[\w-]{1,64}$/.test(id)) continue
       if (k.startsWith('X/')) {
-        if (typeof v == 'string' && v.length < 9_000_000) userApi.writeRemoteScript(id, v)
+        if (typeof v == 'string' && v.length < 9_000_000) {
+          userApi.writeRemoteScript(id, v)
+          scriptCache.delete(id)
+        }
         continue
       }
       const idx = list.findIndex(m => m.id == id)
@@ -298,6 +360,7 @@ const sourcesDomain: Domain = {
           list.splice(idx, 1)
           userApi.deleteScriptFile(id)
         }
+        scriptCache.delete(id)
         continue
       }
       if (!userApi.scriptFileInfo(id)) continue // 脚本内容还没到（或者太大被拒绝）

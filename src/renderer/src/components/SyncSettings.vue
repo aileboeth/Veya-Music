@@ -4,7 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import qrcode from 'qrcode-generator'
 import { api } from '../api'
 import { isAndroid } from '../platform'
-import { initSync, otherDevices, platformName, sync, timeAgo } from '../sync'
+import { initSync, npOf, otherDevices, platformName, sync, timeAgo } from '../sync'
 import { confirmDialog, promptDialog, toast } from '../ui'
 import Icon from './Icon.vue'
 
@@ -164,7 +164,7 @@ const groups = [
         <Icon :name="d.platform == 'android' ? 'phone' : 'desktop'" :size="22" />
         <div class="flex1">
           <b>{{ d.name || platformName(d.platform) }} <small class="dim">{{ platformName(d.platform) }}{{ d.version ? ' · ' + d.version : '' }}</small></b>
-          <span>{{ d.online ? (d.np?.song ? `正在${d.np.playing ? '播放' : '暂停'}：${d.np.song.name} - ${d.np.song.singer}` : '在线') : `离线 · ${timeAgo(d.lastSeen)}` }}</span>
+          <span>{{ d.online ? (npOf(d)?.song ? `正在${npOf(d).playing ? '播放' : '暂停'}：${npOf(d).song.name} - ${npOf(d).song.singer}` : '在线') : `离线 · ${timeAgo(d.lastSeen)}` }}</span>
         </div>
         <button v-if="!d.online" class="icon-btn" title="从列表里移除（它下次连上会重新出现）" @click="api('sync.forget', d.id)"><Icon name="close" :size="15" /></button>
       </div>

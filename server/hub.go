@@ -167,7 +167,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(4 << 20)
-	ip := clientIP(r)
+	ip := h.s.clientIP(r)
 
 	// 第一条消息必须是鉴权（密钥不放在网址里，避免出现在代理日志中）
 	ws.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -298,8 +298,12 @@ func (h *Hub) reader(c *conn) {
 					sent++
 				}
 			}
-			if sent == 0 && m.ID != "" {
-				c.push(mustJSON(map[string]any{"type": "cmdError", "id": m.ID, "error": "对方设备不在线"}))
+			if m.ID != "" {
+				if sent == 0 {
+					c.push(mustJSON(map[string]any{"type": "cmdError", "id": m.ID, "to": m.To, "cmd": m.Cmd, "error": "对方设备不在线"}))
+				} else {
+					c.push(mustJSON(map[string]any{"type": "cmdOk", "id": m.ID}))
+				}
 			}
 			h.mu.Unlock()
 		case "forget":

@@ -56,23 +56,32 @@ object LyricOverlay {
                 PixelFormat.TRANSLUCENT,
             )
             p.gravity = Gravity.TOP or Gravity.START
-            p.y = if (c.has("y") && !c.isNull("y")) c.optInt("y").coerceIn(0, dm.heightPixels - 100) else (dm.heightPixels * 0.62).toInt()
-            params = p
-            view = v
-            applyConf()
-            wm.addView(v, p)
+            val maxY = (dm.heightPixels - 100).coerceAtLeast(0)
+            p.y = if (c.has("y") && !c.isNull("y")) c.optInt("y").coerceIn(0, maxY) else (dm.heightPixels * 0.62).toInt()
+            configure(v, p)
+            v.title = PlayerHub.trackTitle()
             val cur = PlayerHub.lines.getOrNull(PlayerHub.lineIndex)
             v.setLine(cur, PlayerHub.lines.getOrNull(PlayerHub.lineIndex + 1))
             v.playing = PlayerHub.isPlaying()
+            try {
+                wm.addView(v, p)
+            } catch (e: Exception) {
+                WebHost.log("overlay addView failed: ${e.message}")
+                return JSONObject().put("shown", false)
+            }
+            params = p
+            view = v
             v.invalidate()
         } else applyConf()
         return JSONObject().put("shown", true)
     }
 
-    fun hide() {
+    fun hide(notify: Boolean = false) {
+        val wasShown = view != null
         view?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         view = null
         params = null
+        if (notify && wasShown) WebHost.emit("overlay", JSONObject().put("type", "closed"))
     }
 
     fun setConf(c: JSONObject) {
@@ -80,13 +89,17 @@ object LyricOverlay {
         applyConf()
     }
 
-    private fun applyConf() {
-        val v = view ?: return
-        val p = params ?: return
+    private fun configure(v: LyricView, p: WindowManager.LayoutParams) {
         v.applyConf(conf)
         val locked = conf.optBoolean("locked")
         p.flags = if (locked) p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         if (locked) v.controls = false
+    }
+
+    private fun applyConf() {
+        val v = view ?: return
+        val p = params ?: return
+        configure(v, p)
         try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
     }
 
@@ -117,16 +130,14 @@ object LyricOverlay {
     private fun moveBy(dy: Float) {
         val p = params ?: return
         val v = view ?: return
-        p.y = (p.y + dy).toInt().coerceIn(0, VeyaApp.instance.resources.displayMetrics.heightPixels - v.height)
+        val maxY = (VeyaApp.instance.resources.displayMetrics.heightPixels - v.height).coerceAtLeast(0)
+        p.y = (p.y + dy).toInt().coerceIn(0, maxY)
         try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
     }
 
     private fun command(cmd: String) {
         when (cmd) {
-            "close" -> {
-                hide()
-                WebHost.emit("overlay", JSONObject().put("type", "closed"))
-            }
+            "close" -> hide(notify = true)
             "lock" -> {
                 conf.put("locked", true)
                 applyConf()

@@ -254,17 +254,23 @@ const pickQualitys = (song: any, preferred: string, supported: string[] | undefi
   return list
 }
 
+const ENCRYPTED_EXT = /\.(?:mgg\d*|mflac\d*|qmc\w*|ncm|kgm\w*|kwm|vpr|tkm|bkc\w*)(?:$|[?#])/i
+
 /** 看文件开头是不是播放器认识的音频格式（有的音源会给 .mgg / .mflac 这类加密文件，或者把报错 JSON 当成音频返回） */
-const looksLikeAudio = (head: Uint8Array, contentType: string) => {
+const looksLikeAudio = (head: Uint8Array, url = '', finalUrl = '') => {
+  if (ENCRYPTED_EXT.test(url) || (finalUrl && ENCRYPTED_EXT.test(finalUrl))) return false
   const b = Buffer.from(head)
   if (b.length < 12) return false
   const tag = b.toString('latin1', 0, 4)
-  if (tag.startsWith('ID3') || ['fLaC', 'OggS', 'RIFF', 'FORM'].includes(tag)) return true
+  if (tag.startsWith('ID3') || ['fLaC', 'OggS', 'RIFF', 'FORM', 'ADIF'].includes(tag)) return true
   if (b.toString('latin1', 4, 8) == 'ftyp') return true
   if (b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) return true // webm / mkv
-  if (b[0] == 0xff && (b[1] & 0xe0) == 0xe0) return true // mp3 / aac 帧头
-  // 其他少见格式：服务器明确说是音频、内容又不是文本，就放行
-  return /^(audio|video)\//i.test(contentType) && !/^\s*[{[<]/.test(b.toString('latin1', 0, 16))
+  // mp3 / aac 帧头（允许极少数文件开头带 0x00 填充字节）
+  let i = 0
+  while (i < b.length - 4 && b[i] == 0) i++
+  if (b.toString('latin1', i, i + 3) == 'ID3') return true
+  if (b[i] == 0xff && (b[i + 1] & 0xe0) == 0xe0 && (b[i + 1] & 0x18) != 0x08) return true
+  return false
 }
 
 /** 取到链接后先读开头一点，确认播放器真的能放（和播放器走同一个网络通道），不行就抛错让上层换下一个音源 */
@@ -279,12 +285,12 @@ const checkPlayable = async(url: string, expectSec = 0) => {
     if (expectSec >= 60 && total > 0 && total < expectSec * 5000) throw new Error('只有试听片段，不是完整的歌')
     const reader = res.body!.getReader()
     let head = Buffer.alloc(0)
-    while (head.length < 12) {
+    while (head.length < 12 || (head.length < 512 && head.every(x => x == 0))) {
       const { done, value } = await reader.read()
       if (done) break
       head = Buffer.concat([head, Buffer.from(value)])
     }
-    if (!looksLikeAudio(head, res.headers.get('content-type') ?? '')) throw new Error('链接不是能直接播放的音频（可能是加密格式）')
+    if (!looksLikeAudio(head, url, res.url ?? '')) throw new Error('链接不是能直接播放的音频（可能是加密格式）')
   } catch (err: any) {
     throw new Error(err?.name == 'AbortError' ? '链接连接超时' : (err?.message ?? String(err)))
   } finally {
@@ -428,11 +434,11 @@ const probeUrl = async(url: string) => {
   while (bytes < PROBE_BYTES) {
     const { done, value } = await reader.read()
     if (done) break
-    if (head.length < 12) head = Buffer.concat([head, Buffer.from(value)])
+    if (head.length < 512) head = Buffer.concat([head, Buffer.from(value)])
     bytes += value.length
   }
   void reader.cancel().catch(() => {})
-  if (!looksLikeAudio(head, res.headers.get('content-type') ?? '')) throw new Error('链接不是能直接播放的音频（可能是加密格式）')
+  if (!looksLikeAudio(head, url, res.url ?? '')) throw new Error('链接不是能直接播放的音频（可能是加密格式）')
   if (bytes < 30_000) throw new Error('链接内容无效')
   return Math.round(bytes / 1024 / Math.max(0.05, (Date.now() - t0) / 1000))
 }

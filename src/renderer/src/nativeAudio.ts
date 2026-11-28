@@ -19,25 +19,67 @@ export class NativeAudio extends EventTarget {
   private buffering = false
   private loadId = 0
   private seq = 0
-  private playWaiters: Array<{ resolve: () => void, reject: (e: any) => void }> = []
+  private playWaiters: Array<{ resolve: () => void, reject: (e: any) => void, timer: any }> = []
 
   constructor(bridge: Bridge) {
     super()
     this.bridge = bridge
     bridge.on(e => this.onNative(e))
+    // 渲染进程重建后向原生层同步正在播放的状态，避免 loadId 失步
+    bridge.cmd('sync')
   }
 
   private fire(type: string) { this.dispatchEvent(new Event(type)) }
+  private resolvePlayWaiters() {
+    for (const w of this.playWaiters.splice(0)) {
+      clearTimeout(w.timer)
+      w.resolve()
+    }
+  }
+  private rejectPlayWaiters(name = 'AbortError', message = '播放已中断') {
+    for (const w of this.playWaiters.splice(0)) {
+      clearTimeout(w.timer)
+      w.reject(Object.assign(new Error(message), { name }))
+    }
+  }
 
   private onNative(e: any) {
     if (!e) return
+    if (e.type == 'sync') {
+      if (this.seq == 0 && e.loadId > 0) {
+        this.loadId = e.loadId
+        this.seq = e.loadId
+        if (e.url) this._src = e.url
+        if (typeof e.pos == 'number') {
+          this.pos = e.pos
+          this.posAt = performance.now()
+        }
+        if (typeof e.dur == 'number' && e.dur > 0 && e.dur != this._dur) {
+          const first = !Number.isFinite(this._dur)
+          this._dur = e.dur
+          if (first) this.fire('loadedmetadata')
+          this.fire('durationchange')
+        }
+        this.buffering = !!e.buffering
+        if (e.playing) {
+          this._paused = false
+          this.fire('playing')
+          if (this.buffering) this.fire('waiting')
+        } else {
+          this._paused = true
+        }
+      }
+      return
+    }
     if (e.type == 'advanced') {
       // 原生层已经接着放预加载的下一首
       this.loadId = e.loadId
+      this.seq = Math.max(this.seq, e.loadId ?? 0)
       this._src = e.url ?? this._src
       this._dur = NaN
       this.pos = 0
       this.posAt = performance.now()
+      this.buffering = false
       this.error = null
       this.dispatchEvent(new CustomEvent('advanced', { detail: e }))
       return
@@ -58,10 +100,15 @@ export class NativeAudio extends EventTarget {
         this.fire('timeupdate')
         break
       case 'ready':
+        this.buffering = false
         this.fire('canplay')
         break
       case 'buffering':
         this.buffering = !!e.value
+        if (e.playWhenReady && this._paused) {
+          this._paused = false
+          this.fire('play')
+        }
         if (this.buffering) this.fire('waiting')
         else this.fire('canplay')
         break
@@ -70,21 +117,27 @@ export class NativeAudio extends EventTarget {
           this._paused = false
           this.buffering = false
           this.fire('playing')
-          for (const w of this.playWaiters.splice(0)) w.resolve()
-        } else if (!this._paused) {
+          this.resolvePlayWaiters()
+        } else {
+          this.buffering = false
+          const wasPaused = this._paused
           this._paused = true
-          this.fire('pause')
+          this.rejectPlayWaiters()
+          if (!wasPaused) this.fire('pause')
         }
         break
       case 'ended':
+        this.buffering = false
         this._paused = true
+        this.rejectPlayWaiters()
         this.fire('pause')
         this.fire('ended')
         break
       case 'error':
         this.error = { code: 4, message: String(e.message ?? '播放出错') }
+        this.buffering = false
         this._paused = true
-        for (const w of this.playWaiters.splice(0)) w.reject(Object.assign(new Error(this.error.message), { name: 'NotSupportedError' }))
+        this.rejectPlayWaiters('NotSupportedError', this.error.message)
         this.fire('error')
         break
     }
@@ -98,6 +151,8 @@ export class NativeAudio extends EventTarget {
     this.pos = 0
     this.posAt = performance.now()
     this._paused = true
+    this.buffering = !!this._src
+    this.rejectPlayWaiters()
     this.loadId = ++this.seq
     if (!this._src) {
       this.bridge.cmd('stop')
@@ -109,9 +164,29 @@ export class NativeAudio extends EventTarget {
     if (name == 'src') {
       this._src = ''
       this.loadId = ++this.seq
+      this._dur = NaN
+      this.pos = 0
       this._paused = true
+      this.buffering = false
+      this.rejectPlayWaiters()
       this.bridge.cmd('stop')
     }
+  }
+  load() {
+    this.rejectPlayWaiters()
+    if (!this._src) {
+      this._paused = true
+      this.buffering = false
+      return
+    }
+    this.error = null
+    this._dur = NaN
+    this.pos = 0
+    this.posAt = performance.now()
+    this._paused = true
+    this.buffering = true
+    this.loadId = ++this.seq
+    this.bridge.cmd('load', { url: this._src, loadId: this.loadId })
   }
 
   get paused() { return this._paused }
@@ -134,23 +209,27 @@ export class NativeAudio extends EventTarget {
 
   play() {
     if (!this._src) return Promise.reject(Object.assign(new Error('没有音频'), { name: 'NotSupportedError' }))
+    const wasPaused = this._paused
+    this._paused = false
     this.fire('play')
     this.bridge.cmd('play')
-    if (!this._paused) return Promise.resolve()
+    if (!wasPaused && !this.buffering && !this.playWaiters.length) return Promise.resolve()
     return new Promise<void>((resolve, reject) => {
-      this.playWaiters.push({ resolve, reject })
       // 很少见：原生层一直没回报（比如链接一直在缓冲）——不要让调用方永远等着
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         const i = this.playWaiters.findIndex(w => w.resolve == resolve)
         if (i > -1) {
           this.playWaiters.splice(i, 1)
           resolve()
         }
       }, 20_000)
+      this.playWaiters.push({ resolve, reject, timer })
     })
   }
   pause() {
     this.bridge.cmd('pause')
+    this.buffering = false
+    this.rejectPlayWaiters()
     if (!this._paused) {
       this._paused = true
       this.fire('pause')

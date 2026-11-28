@@ -163,8 +163,12 @@ export const buildProfile = () => {
     }
   }
   const disliked = dislikedInfos()
-  const dislikedIds = getDislikes().songs
-  for (const id of Object.keys(dislikedIds)) weights.delete(id)
+  const dislikes = getDislikes()
+  const dislikedIds = dislikes.songs
+  const dislikedSingers = new Set(dislikes.singers ?? [])
+  for (const [id, { song }] of weights) {
+    if (dislikedIds[id] || singersOf(song.singer).some(n => dislikedSingers.has(n))) weights.delete(id)
+  }
   const artists = new Map<string, number>()
   for (const { song, w } of weights.values()) {
     for (const name of singersOf(song.singer)) artists.set(name, (artists.get(name) ?? 0) + w)
@@ -174,8 +178,9 @@ export const buildProfile = () => {
     const name = mainSinger(s)
     if (name) artists.set(name, (artists.get(name) ?? 0) - 1.5)
   }
+  for (const name of dislikedSingers) artists.delete(name)
   const seeds = [...weights.values()].sort((a, b) => b.w - a.w)
-  const topArtists = [...artists.entries()].sort((a, b) => b[1] - a[1])
+  const topArtists = [...artists.entries()].filter(([, w]) => w > 0).sort((a, b) => b[1] - a[1])
   return { seeds, artists, topArtists }
 }
 
@@ -216,14 +221,16 @@ const toTxSongId = async(song: any): Promise<number | null> => {
   if (song.source == 'tx' && song.songId) return Number(song.songId)
   const key = nameKey(song)
   if (txIdCache.has(key)) return txIdCache.get(key)!
-  let id: number | null = null
   try {
     const r = await searchMusic('tx', `${song.name} ${mainSinger(song)}`.trim(), 1, 10)
     const hit = r.list.find((s: any) => nameKey(s) == key) ?? r.list.find((s: any) => mainSinger(s) == mainSinger(song)) ?? null
-    id = hit?.songId ? Number(hit.songId) : null
-  } catch {}
-  txIdCache.set(key, id)
-  return id
+    const id = hit?.songId ? Number(hit.songId) : null
+    txIdCache.set(key, id)
+    if (txIdCache.size > 2000) txIdCache.delete(txIdCache.keys().next().value!)
+    return id
+  } catch {
+    return null
+  }
 }
 
 /** 相似歌曲；拿不到时退化为同歌手的其他热门歌 */

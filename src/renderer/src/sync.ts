@@ -17,6 +17,7 @@ export interface SyncState {
   error: string
   pending: number
   devices: SyncDevice[]
+  clockSeq?: number
   /** 界面上显示「正在同步…」：一次同步超过 1.5 秒才显示，平时的小同步一闪而过，不打扰 */
   showSyncing?: boolean
 }
@@ -24,7 +25,7 @@ export interface SyncState {
 export const sync = reactive<SyncState>({
   paired: false, enabled: false, url: '', server: '', deviceId: '', deviceName: '',
   groups: { lists: true, history: true, sources: true, settings: true },
-  online: false, syncing: false, lastSync: 0, error: '', pending: 0, devices: [], showSyncing: false,
+  online: false, syncing: false, lastSync: 0, error: '', pending: 0, devices: [], clockSeq: 0, showSyncing: false,
 })
 
 let slowTimer: any = null
@@ -44,22 +45,43 @@ const updateShowSyncing = () => {
 /** 其他设备最新上报的「正在播放」：设备 id -> 状态 */
 export const remoteNP = reactive<Record<string, any>>({})
 
+const syncRemoteNP = (s: SyncState) => {
+  const onlineIds = new Set<string>()
+  for (const d of s.devices) {
+    if (!d.online || d.id == s.deviceId) continue
+    onlineIds.add(d.id)
+    if (d.np) remoteNP[d.id] = d.np
+    else delete remoteNP[d.id]
+  }
+  for (const id of Object.keys(remoteNP)) {
+    if (!onlineIds.has(id)) delete remoteNP[id]
+  }
+}
+
+export const npOf = (d: SyncDevice | string) => {
+  const id = typeof d == 'string' ? d : d.id
+  return remoteNP[id] ?? (typeof d == 'string' ? sync.devices.find(x => x.id == id)?.np : d.np) ?? null
+}
+
 let inited = false
 export const initSync = async() => {
   if (inited) return
   inited = true
   Object.assign(sync, await api<SyncState>('sync.state'))
   updateShowSyncing()
+  syncRemoteNP(sync)
   on('sync:state', (s: SyncState) => {
     Object.assign(sync, s)
     updateShowSyncing()
-    // 下线的设备不再显示它在放什么
-    for (const id of Object.keys(remoteNP)) if (!s.devices.some(d => d.id == id && d.online)) delete remoteNP[id]
-    for (const d of s.devices) if (d.online && d.np && d.id != s.deviceId) remoteNP[d.id] ??= d.np
+    syncRemoteNP(s)
   })
   on('sync:np', (device: string, st: any) => {
-    if (st) remoteNP[device] = st
-    else delete remoteNP[device]
+    if (device != sync.deviceId) {
+      if (st) remoteNP[device] = st
+      else delete remoteNP[device]
+    }
+    const dev = sync.devices.find(d => d.id == device)
+    if (dev) dev.np = st ?? undefined
   })
 }
 

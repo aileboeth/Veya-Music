@@ -21,7 +21,11 @@ const queueSource = computed(() => ({ type: 'board', name: title.value, route: {
 
 let token = 0
 const loadSongs = async() => {
-  if (!boardId.value) return
+  if (!boardId.value) {
+    songs.value = []
+    loading.value = false
+    return
+  }
   const tk = ++token
   loading.value = true
   error.value = ''
@@ -37,15 +41,29 @@ const loadSongs = async() => {
 }
 const loadBoards = async(keepId = false) => {
   const src = source.value
+  token++
   boards.value = []
+  songs.value = []
+  error.value = ''
+  loading.value = true
   try {
     const list = await api('board.list', src)
     if (src != source.value) return
     boards.value = list
-    if (!keepId || !list.some((b: any) => b.id == boardId.value)) boardId.value = list[0]?.id ?? ''
+    if (!list.length) {
+      boardId.value = ''
+      loading.value = false
+      return
+    }
+    const nextId = keepId && list.some((b: any) => b.id == boardId.value) ? boardId.value : list[0].id
+    if (nextId != boardId.value) boardId.value = nextId
     else void loadSongs()
   } catch (err: any) {
+    if (src != source.value) return
+    boardId.value = ''
+    songs.value = []
     error.value = err.message || '榜单加载失败'
+    loading.value = false
   }
 }
 onMounted(() => loadBoards(!!props.params.id))
@@ -69,7 +87,7 @@ watch(boardId, loadSongs)
         <button class="btn primary" :disabled="!songs.length" @click="playList(songs, 0, queueSource)"><Icon name="play" :size="16" />播放全部</button>
       </div>
       <div v-if="loading" class="center-box"><span class="spinner" /></div>
-      <div v-else-if="error" class="center-box">{{ error }}<button class="btn" @click="loadSongs">重试</button></div>
+      <div v-else-if="error" class="center-box">{{ error }}<button class="btn" @click="boards.length ? loadSongs() : loadBoards()">重试</button></div>
       <SongList v-else :songs="songs" :source="queueSource" :locate-key="params._locate" empty-text="榜单暂时没有数据" />
     </Page>
   </div>

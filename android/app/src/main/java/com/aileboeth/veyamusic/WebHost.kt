@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
@@ -27,6 +28,7 @@ import java.util.ArrayDeque
 object WebHost {
     const val URL = "https://appassets.androidplatform.net/assets/www/index.html"
     private var webView: WebView? = null
+    private var lastBgRecreateAt = 0L
     private val wrapper by lazy { MutableContextWrapper(VeyaApp.instance) }
     /** 最近的页面日志（排查问题用，设置里可以导出） */
     val logs = ArrayDeque<String>()
@@ -50,9 +52,13 @@ object WebHost {
 
     fun detach(activity: Activity) {
         val wv = webView ?: return
-        if (wrapper.baseContext === activity) wrapper.baseContext = VeyaApp.instance
-        (wv.parent as? ViewGroup)?.removeView(wv)
+        if (wrapper.baseContext === activity) {
+            wrapper.baseContext = VeyaApp.instance
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        }
     }
+
+    fun isAttachedTo(activity: Activity): Boolean = webView != null && wrapper.baseContext === activity
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     private fun create(): WebView {
@@ -94,12 +100,23 @@ object WebHost {
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                // 页面进程被系统杀掉：重建一个（播放中的歌由原生播放器继续放）
+                // 页面进程被系统杀掉：清理旧连接并重建一个（播放中的歌由原生播放器继续放）
                 log("render process gone (crash=${detail.didCrash()})")
+                WsHub.closeAll()
+                Bridge.clearResults()
                 (view.parent as? ViewGroup)?.removeView(view)
                 view.destroy()
                 webView = null
-                MainActivity.current?.reattachWeb()
+                val act = MainActivity.current
+                if (act != null) {
+                    act.reattachWeb()
+                } else if (PlayerHub.isPlaying() || PlaybackService.instance != null) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastBgRecreateAt > 5_000L) {
+                        lastBgRecreateAt = now
+                        VeyaApp.main.post { if (webView == null && MainActivity.current == null) ensure() }
+                    }
+                }
                 return true
             }
         }

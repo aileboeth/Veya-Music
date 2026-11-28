@@ -7,6 +7,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
@@ -36,6 +37,7 @@ object Net {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -50,12 +52,19 @@ object Net {
         }
     }
 
-    fun client(purpose: String? = null, follow: Boolean = true, timeoutMs: Long = 30_000, pin: String? = null): OkHttpClient {
+    fun client(
+        purpose: String? = null,
+        follow: Boolean = true,
+        timeoutMs: Long = 30_000,
+        pin: String? = null,
+        callTimeoutMs: Long = 0L,
+    ): OkHttpClient {
         val b = base.newBuilder()
             .followRedirects(follow)
             .followSslRedirects(follow)
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .callTimeout(timeoutMs + 15_000, TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
         proxyFor(purpose)?.let { b.proxy(it) }
         if (!pin.isNullOrEmpty()) {
             val tm = PinTrustManager(pin)
@@ -64,8 +73,8 @@ object Net {
         return b.build()
     }
 
-    /** 播放器用的客户端：跟随重定向，读超时长一些 */
-    fun playerClient(): OkHttpClient = client("music", true, 45_000)
+    /** 播放器用的客户端：跟随重定向，不设总墙钟上限，仅保留单次读写超时 */
+    fun playerClient(): OkHttpClient = client("music", true, 45_000, callTimeoutMs = 0L)
 
     fun cancel(id: String) {
         calls.remove(id)?.cancel()
@@ -90,13 +99,15 @@ object Net {
                 try { hb.addUnsafeNonAscii(k, v) } catch (_: Exception) {}
             }
         }
-        val body = if (args.has("body") && !args.isNull("body")) {
+        val allowsBody = method != "GET" && method != "HEAD"
+        val body = if (allowsBody && args.has("body") && !args.isNull("body")) {
             val raw = args.getString("body")
             val bytes = if (args.optString("bodyType") == "base64") Base64.decode(raw, Base64.DEFAULT) else raw.toByteArray()
             bytes.toRequestBody(contentType?.toMediaTypeOrNull())
         } else if (method == "POST" || method == "PUT" || method == "PATCH") ByteArray(0).toRequestBody(null) else null
         val req = Request.Builder().url(url).headers(hb.build()).method(method, body).build()
-        val c = client(args.optString("purpose", null), args.optBoolean("follow", true), timeout, args.optString("pin", null).takeIf { !it.isNullOrEmpty() })
+        val callTimeout = if (timeout <= 30_000) timeout + 15_000 else timeout * 2
+        val c = client(args.optString("purpose", null), args.optBoolean("follow", true), timeout, args.optString("pin", null).takeIf { !it.isNullOrEmpty() }, callTimeout)
         val call = c.newCall(req)
         val cancelId = args.optString("cancelId", "")
         if (cancelId.isNotEmpty()) calls[cancelId] = call
@@ -122,7 +133,12 @@ object Net {
                     } catch (_: Exception) {}
                 }
                 val headers = JSONObject()
-                for (name in resp.headers.names()) headers.put(name.lowercase(), resp.headers(name).joinToString(", "))
+                for (name in resp.headers.names()) {
+                    val key = name.lowercase()
+                    val vals = resp.headers(name)
+                    if (key == "set-cookie") headers.put(key, JSONArray(vals))
+                    else headers.put(key, vals.joinToString(", "))
+                }
                 return JSONObject()
                     .put("status", resp.code)
                     .put("statusText", resp.message)
@@ -161,14 +177,23 @@ object Net {
         }
         val u = URL(url)
         val port = if (u.port > 0) u.port else 443
-        val px = proxyFor("sync")
-        val sock = if (px != null && px != Proxy.NO_PROXY) java.net.Socket(px) else java.net.Socket()
-        sock.connect(InetSocketAddress(u.host, port), 12_000)
-        sock.soTimeout = 12_000
-        sock.use { raw ->
-            val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }.socketFactory
-                .createSocket(raw, u.host, port, true) as javax.net.ssl.SSLSocket
-            ssl.use { it.startHandshake() }
+        val target = "https://${u.host}:$port/"
+        // 用 OkHttp 完成 TLS 握手（支持系统代理与 HTTP 代理 CONNECT 隧道）；hostnameVerifier 返回 false 在发出任何 HTTP 数据前中止
+        val b = base.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .sslSocketFactory(pinnedFactory(tm), tm)
+            .hostnameVerifier { _, _ -> false }
+        proxyFor("sync")?.let { b.proxy(it) }
+        val req = Request.Builder().url(target).head().build()
+        try {
+            b.build().newCall(req).execute().close()
+        } catch (e: Exception) {
+            if (got == null) throw e
         }
         val cert = got ?: throw IllegalStateException("没有读到服务器证书")
         if (fingerprint(cert) != fp) throw IllegalStateException("服务器证书和配对码里的指纹对不上（地址填错了，或者连接被拦截）")

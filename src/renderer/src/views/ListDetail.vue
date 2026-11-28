@@ -19,10 +19,11 @@ const info = ref<any>({})
 const loading = ref(true)
 const error = ref('')
 
-const name = computed(() => info.value.name || props.params.name || '歌单')
-const img = computed(() => info.value.img || props.params.img)
-const queueSource = computed(() => ({ type: 'online', name: name.value, route: { name: 'listdetail', params: { source: props.params.source, id: props.params.id, name: name.value, img: img.value ?? '' } } }))
-const saved = computed(() => lists.find(l => l.source == props.params.source && l.sourceListId == props.params.id))
+const listId = computed(() => String(info.value.id || props.params.id))
+const name = computed(() => info.value.name || props.params._name || props.params.name || '歌单')
+const img = computed(() => info.value.img || props.params._img || props.params.img)
+const queueSource = computed(() => ({ type: 'online', name: name.value, route: { name: 'listdetail', params: { source: props.params.source, id: props.params.id } } }))
+const saved = computed(() => lists.find(l => l.source == props.params.source && (l.sourceListId == listId.value || l.sourceListId == props.params.id)))
 
 const load = async() => {
   loading.value = true
@@ -46,7 +47,7 @@ const play = (shuffle = false) => {
 }
 const save = () => {
   if (saved.value) return go('mylist', { id: saved.value.id })
-  createList(name.value, songs.value, { source: props.params.source, sourceListId: props.params.id })
+  createList(name.value, songs.value, { source: props.params.source, sourceListId: listId.value })
   toast(`已收藏到我的歌单：${name.value}`, 'success')
 }
 const downloadAll = async() => {

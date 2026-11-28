@@ -30,9 +30,10 @@ const routerData = (html: string) => {
 }
 
 const fmtTime = (sec: number) => {
-  if (!sec || !Number.isFinite(sec)) return ''
-  const m = Math.floor(sec / 60)
-  const s = Math.round(sec % 60)
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return ''
+  const total = Math.round(sec)
+  const m = Math.floor(total / 60)
+  const s = total % 60
   return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`
 }
 

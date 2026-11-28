@@ -2,7 +2,7 @@
 // 导入其他音乐 App 的歌单：粘贴分享内容，自动识别平台 → 预览、去掉不想要的歌 → 保存
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { api, on, sourceName, type Song } from '../api'
-import { addSongs, createList, lists, type MyList } from '../lists'
+import { addSongs, createList, getList, lists, type MyList } from '../lists'
 import { player, playSong } from '../player'
 import { alertDialog, go, importDialog, toast } from '../ui'
 import Icon from './Icon.vue'
@@ -21,6 +21,8 @@ const hint = ref('')
 const busy = ref(false)
 const progress = ref('')
 const inputEl = ref<HTMLTextAreaElement | null>(null)
+const previewEl = ref<HTMLElement | null>(null)
+let reqId = 0
 
 // ---- 预览 ----
 const step = ref<'input' | 'preview'>('input')
@@ -72,7 +74,15 @@ const enterPreview = (r: any, old: MyList | undefined) => {
 }
 
 watch(() => importDialog.show, show => {
-  if (!show) return
+  if (!show) {
+    if (busy.value) {
+      reqId++
+      busy.value = false
+      progress.value = ''
+      void api('import.cancel').catch(() => {})
+    }
+    return
+  }
   text.value = ''
   hint.value = ''
   reset()
@@ -81,6 +91,7 @@ watch(() => importDialog.show, show => {
   if (preset) {
     const old = lists.find(l => l.id == preset.listId)
     if (!old || !enterPreview(preset.result, old)) importDialog.show = false
+    else void nextTick(() => previewEl.value?.focus())
     return
   }
   void nextTick(() => inputEl.value?.focus())
@@ -93,19 +104,18 @@ const off = on('import:progress', (p: { stage: string, done: number, total: numb
 onBeforeUnmount(off)
 
 const close = () => {
-  if (busy.value) void api('import.cancel').catch(() => {})
-  busy.value = false
   importDialog.show = false
 }
 
 const run = async() => {
   const input = text.value.trim()
   if (!input || busy.value) return
+  const id = ++reqId
   busy.value = true
   progress.value = '正在读取歌单…'
   try {
     const r = await api('import.playlist', input, hint.value)
-    if (!busy.value) return
+    if (id != reqId) return
     if (!r.songs.length) throw new Error('歌单里的歌一首都没有匹配到')
     const old = r.source ? lists.find(l => l.source == r.source && l.sourceListId == r.sourceListId) : undefined
     if (!enterPreview(r, old)) {
@@ -114,11 +124,14 @@ const run = async() => {
       toast(`「${old!.name}」之前导入过，没有新增的歌`, 'success')
       return
     }
+    void nextTick(() => previewEl.value?.focus())
   } catch (err: any) {
-    if (busy.value && !/已取消/.test(err.message)) void alertDialog('导入失败', err.message)
+    if (id == reqId && !/已取消/.test(err.message)) void alertDialog('导入失败', err.message)
   } finally {
-    busy.value = false
-    progress.value = ''
+    if (id == reqId) {
+      busy.value = false
+      progress.value = ''
+    }
   }
 }
 
@@ -145,7 +158,8 @@ const save = () => {
   if (!chosen.length && !syncing.value) return
   // 没勾的歌记下来：以后「同步更新」不会又把它们加回来
   const dropped = rows.value.filter(s => !picked.value.has(s.id)).map(s => s.id)
-  let target = exist.value
+  let target = exist.value ? getList(exist.value.id) : undefined
+  const wasExist = !!target
   if (target) {
     addSongs(target.id, chosen)
     if (dropped.length) target.removed = [...new Set([...(target.removed ?? []), ...dropped])].slice(-5000)
@@ -154,14 +168,14 @@ const save = () => {
   }
   importDialog.show = false
   go('mylist', { id: target.id })
-  toast(exist.value ? (chosen.length ? `已往「${target.name}」里新增 ${chosen.length} 首` : `「${target.name}」没有新增歌曲`) : `已从${r.platformName}导入「${target.name}」，共 ${chosen.length} 首`, 'success', 4000)
+  toast(wasExist ? (chosen.length ? `已往「${target.name}」里新增 ${chosen.length} 首` : `「${target.name}」没有新增歌曲`) : `已从${r.platformName}导入「${target.name}」，共 ${chosen.length} 首`, 'success', 4000)
 }
 </script>
 
 <template>
   <Transition name="modal">
     <div v-if="importDialog.show" class="modal-mask" @mousedown.self="close">
-      <div v-if="step == 'input'" class="modal" @keydown.esc="close">
+      <div v-if="step == 'input'" class="modal" tabindex="-1" @keydown.esc.stop="close">
         <h3>导入歌单</h3>
         <p class="tip">
           在音乐 App 里打开歌单 →「分享」→「复制链接」，把复制到的内容整段粘贴到下面。<br>
@@ -184,7 +198,7 @@ const save = () => {
         </div>
       </div>
 
-      <div v-else class="modal wide" @keydown.esc="close">
+      <div v-else ref="previewEl" class="modal wide" tabindex="-1" @keydown.esc.stop="close">
         <h3>{{ syncing ? '同步更新' : '预览歌单' }}</h3>
         <div class="row gap8 name-row">
           <span class="dim">歌单名</span>
@@ -237,7 +251,7 @@ const save = () => {
 
 <style scoped>
 .modal-mask { position: fixed; inset: 0; z-index: 119; background: rgba(10, 14, 30, 0.35); display: flex; align-items: center; justify-content: center; backdrop-filter: blur(3px); }
-.modal { width: 560px; max-width: calc(100vw - 40px); padding: 24px; border-radius: 18px; background: var(--panel-strong); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.modal { width: 560px; max-width: calc(100vw - 40px); padding: 24px; border-radius: 18px; background: var(--panel-strong); border: 1px solid var(--border); box-shadow: var(--shadow); outline: none; }
 .modal.wide { width: 760px; display: flex; flex-direction: column; max-height: calc(100vh - 60px); }
 .modal h3 { margin: 0 0 10px; font-size: 17px; }
 .tip { margin: 0 0 14px; color: var(--text2); line-height: 1.75; font-size: 13px; }

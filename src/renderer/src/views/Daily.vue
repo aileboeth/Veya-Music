@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, type Song } from '../api'
 import Icon from '../components/Icon.vue'
 import Page from '../components/Page.vue'
@@ -15,7 +15,8 @@ const songs = ref<Song[]>([])
 const cold = ref(false)
 const loading = ref(true)
 const error = ref('')
-const today = new Date()
+const today = ref(new Date())
+const clockTimer = setInterval(() => { today.value = new Date() }, 60_000)
 const queueSource = { type: 'daily', name: '每日推荐', route: { name: 'daily', params: {} } }
 
 const load = async(force = false) => {
@@ -33,12 +34,14 @@ const load = async(force = false) => {
   }
 }
 onMounted(() => load())
+onActivated(() => { today.value = new Date() })
+onBeforeUnmount(() => clearInterval(clockTimer))
 /** 标记不喜欢后主进程会从缓存里移除，这里重新读取 */
-const reload = () => void api('rec.daily').then(r => { songs.value = r.songs })
+const reload = () => void api('rec.daily').then(r => { songs.value = r.songs }).catch(() => {})
 watch(dislikeVersion, reload)
 
 const saveAs = () => {
-  createList(`每日推荐 ${today.getMonth() + 1}.${today.getDate()}`, songs.value)
+  createList(`每日推荐 ${today.value.getMonth() + 1}.${today.value.getDate()}`, songs.value)
   toast('已保存为歌单', 'success')
 }
 </script>

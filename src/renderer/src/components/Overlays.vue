@@ -30,10 +30,24 @@ const runItem = (item: MenuItem) => {
 
 // ----- 对话框 -----
 const inputEl = ref<HTMLInputElement | null>(null)
+const dialogEl = ref<HTMLElement | null>(null)
+const pickerEl = ref<HTMLElement | null>(null)
 watch(() => dialog.show, show => {
-  if (show && dialog.type == 'prompt') void nextTick(() => { inputEl.value?.focus(); inputEl.value?.select() })
+  if (!show) return
+  void nextTick(() => {
+    if (dialog.type == 'prompt') { inputEl.value?.focus(); inputEl.value?.select() }
+    else dialogEl.value?.focus()
+  })
+})
+watch(() => listPicker.show, show => {
+  if (show) void nextTick(() => pickerEl.value?.focus())
 })
 const ok = () => closeDialog(dialog.type == 'prompt' ? dialog.value.trim() || null : true)
+const onDialogEnter = (e: KeyboardEvent) => {
+  if ((e.target as HTMLElement)?.tagName == 'BUTTON') return
+  e.preventDefault()
+  ok()
+}
 
 // ----- 添加到歌单 -----
 const addTo = (listId: string, name: string) => {
@@ -75,7 +89,7 @@ const createAndAdd = () => {
   <!-- 对话框 -->
   <Transition name="modal">
     <div v-if="dialog.show" class="modal-mask" @mousedown.self="closeDialog(null)">
-      <div class="modal" @keydown.enter="ok" @keydown.esc="closeDialog(null)">
+      <div ref="dialogEl" class="modal" tabindex="-1" @keydown.enter="onDialogEnter" @keydown.esc.stop="closeDialog(null)">
         <h3>{{ dialog.title }}</h3>
         <p v-if="dialog.message" class="msg">{{ dialog.message }}</p>
         <input v-if="dialog.type == 'prompt'" ref="inputEl" v-model="dialog.value" class="input" :placeholder="dialog.placeholder" maxlength="200" spellcheck="false" />
@@ -90,7 +104,7 @@ const createAndAdd = () => {
   <!-- 添加到歌单 -->
   <Transition name="modal">
     <div v-if="listPicker.show" class="modal-mask" @mousedown.self="listPicker.show = false">
-      <div class="modal picker" @keydown.esc="listPicker.show = false">
+      <div ref="pickerEl" class="modal picker" tabindex="-1" @keydown.esc.stop="listPicker.show = false">
         <h3>添加到歌单 <small class="dim">{{ listPicker.songs.length }} 首</small></h3>
         <div class="list">
           <button v-for="l in lists" :key="l.id" class="pick" @click="addTo(l.id, l.name)">
@@ -130,7 +144,7 @@ const createAndAdd = () => {
 .menu-enter-from { opacity: 0; transform: scale(0.96); }
 
 .modal-mask { position: fixed; inset: 0; z-index: 120; background: rgba(10, 14, 30, 0.35); display: flex; align-items: center; justify-content: center; backdrop-filter: blur(3px); }
-.modal { width: 400px; max-width: calc(100vw - 40px); padding: 24px; border-radius: 18px; background: var(--panel-strong); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.modal { width: 400px; max-width: calc(100vw - 40px); padding: 24px; border-radius: 18px; background: var(--panel-strong); border: 1px solid var(--border); box-shadow: var(--shadow); outline: none; }
 .modal h3 { margin: 0 0 12px; font-size: 17px; }
 .modal h3 small { font-size: 12px; font-weight: 400; margin-left: 6px; }
 .msg { margin: 0 0 14px; color: var(--text2); line-height: 1.7; white-space: pre-wrap; user-select: text; max-height: 50vh; overflow-y: auto; }

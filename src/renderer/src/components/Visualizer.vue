@@ -36,7 +36,7 @@ const resize = () => {
   h = el.clientHeight
   el.width = Math.round(w * dpr)
   el.height = Math.round(h * dpr)
-  getCtx()!.setTransform(dpr, 0, 0, dpr, 0, 0)
+  getCtx()?.setTransform(dpr, 0, 0, dpr, 0, 0)
 }
 
 /** 把 256 个频点按对数分成 48 段（低频分得细），并做一点平滑 */

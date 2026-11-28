@@ -2,6 +2,7 @@
 // 自签名证书按配对码里的指纹固定：第一次连接只读证书（不发任何数据）核对指纹，之后用这张证书当作唯一信任的根证书。
 import https from 'https'
 import http from 'http'
+import net from 'net'
 import tls from 'tls'
 import crypto from 'crypto'
 import WebSocket from 'ws'
@@ -46,7 +47,7 @@ export const fetchPinnedCert = (url: string, fp: string): Promise<string> => new
     req.end()
     return
   }
-  const sock = tls.connect({ host, port, servername: /[a-z]/i.test(host) ? host : undefined, rejectUnauthorized: false, timeout: 12_000 }, () => {
+  const sock = tls.connect({ host, port, servername: net.isIP(host) === 0 ? host : undefined, rejectUnauthorized: false, timeout: 12_000 }, () => {
     const der = sock.getPeerCertificate()?.raw
     sock.end()
     done(der)
@@ -115,15 +116,19 @@ export const openSocket = (c: TransportConf, onOpen: () => void, onMessage: (msg
     closed = true
     onClose(reason)
   }
-  ws.on('open', onOpen)
+  ws.on('open', () => {
+    if (closed) return
+    onOpen()
+  })
   ws.on('message', (data: WebSocket.RawData) => {
+    if (closed) return
     try { onMessage(JSON.parse(data.toString())) } catch {}
   })
   ws.on('close', (code: number) => close(`连接断开（${code}）`))
   ws.on('error', (err: any) => close(err?.message ?? String(err)))
   return {
-    send: (obj: any) => { if (ws.readyState == WebSocket.OPEN) ws.send(JSON.stringify(obj)) },
-    close: () => { try { ws.close() } catch {} ; close('closed') },
+    send: (obj: any) => { if (!closed && ws.readyState == WebSocket.OPEN) ws.send(JSON.stringify(obj)) },
+    close: () => { close('closed'); try { ws.close() } catch {} },
   }
 }
 

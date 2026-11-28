@@ -15,18 +15,25 @@ import (
 	"time"
 )
 
+const (
+	maxFailEntries = 10000
+	failEntryTTL   = 30 * time.Minute
+)
+
 type Server struct {
-	cfg     *Config
-	store   *Store
-	hub     *Hub
-	storeID string
-	fails   sync.Map // ip -> *failInfo，密钥错误时限速
+	cfg       *Config
+	store     *Store
+	hub       *Hub
+	storeID   string
+	failsMu   sync.Mutex
+	fails     map[string]*failInfo // ip -> *failInfo，密钥错误时限速（带过期与容量上限）
+	lastSweep time.Time
 }
 
 type failInfo struct {
-	mu    sync.Mutex
 	n     int
 	until time.Time
+	last  time.Time
 }
 
 var deviceRe = regexp.MustCompile(`^[\w.-]{6,64}$`)
@@ -36,7 +43,7 @@ func NewServer(cfg *Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, store: st}
+	s := &Server{cfg: cfg, store: st, fails: make(map[string]*failInfo)}
 	s.storeID = loadStoreID(cfg.DataDir)
 	s.hub = newHub(s)
 	return s, nil
@@ -53,43 +60,131 @@ func loadStoreID(dir string) string {
 	return id
 }
 
-func clientIP(r *http.Request) string {
+func (s *Server) behindProxy() bool {
+	if s.cfg == nil || s.cfg.CertFile != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(s.cfg.Listen)
+	if err != nil {
+		host = s.cfg.Listen
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseValidIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) == 0 || len(raw) > 64 {
+		return ""
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	// 只在反向代理模式（监听本机）下相信转发头
-	if host == "127.0.0.1" || host == "::1" {
-		if v := r.Header.Get("CF-Connecting-IP"); v != "" {
-			return v
+	if parsed := parseValidIP(host); parsed != "" {
+		host = parsed
+	}
+	// 只在反向代理模式（无内置 TLS 且监听本机，且来源为本机）下相信反代写入的真实 IP 头
+	if s.behindProxy() && (host == "127.0.0.1" || host == "::1") {
+		if ip := parseValidIP(r.Header.Get("X-Real-IP")); ip != "" {
+			return ip
 		}
-		if v := r.Header.Get("X-Forwarded-For"); v != "" {
-			return strings.TrimSpace(strings.Split(v, ",")[0])
+		// 取 X-Forwarded-For 最右侧由可信反代追加的合法 IP，防止客户端伪造左侧值或 CF-Connecting-IP
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := parseValidIP(parts[i]); ip != "" {
+					return ip
+				}
+			}
 		}
 	}
 	return host
 }
 
+func (s *Server) sweepFailsLocked(now time.Time) {
+	s.lastSweep = now
+	for k, info := range s.fails {
+		if !now.Before(info.until) && now.Sub(info.last) > failEntryTTL {
+			delete(s.fails, k)
+		}
+	}
+	if len(s.fails) < maxFailEntries {
+		return
+	}
+	// 遭受随机 IP 洪水时：先淘汰未封禁条目，若仍超上限则淘汰最久未活跃条目
+	for k, info := range s.fails {
+		if !now.Before(info.until) {
+			delete(s.fails, k)
+			if len(s.fails) < maxFailEntries {
+				return
+			}
+		}
+	}
+	for len(s.fails) >= maxFailEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, info := range s.fails {
+			if first || info.last.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = info.last
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.fails, oldestKey)
+	}
+}
+
+func (s *Server) resetFails(ip string) {
+	s.failsMu.Lock()
+	delete(s.fails, ip)
+	s.failsMu.Unlock()
+}
+
 // checkKey 校验密钥；连续输错会被暂时拒绝，防止被暴力猜
 func (s *Server) checkKey(ip, key string) (ok bool, blocked bool) {
-	v, _ := s.fails.LoadOrStore(ip, &failInfo{})
-	f := v.(*failInfo)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if time.Now().Before(f.until) {
+	s.failsMu.Lock()
+	defer s.failsMu.Unlock()
+	now := time.Now()
+	f, exists := s.fails[ip]
+	if exists && now.Before(f.until) {
+		f.last = now
 		return false, true
 	}
 	if key != "" && subtle.ConstantTimeCompare([]byte(key), []byte(s.cfg.Key)) == 1 {
-		f.n = 0
+		if exists {
+			delete(s.fails, ip)
+		}
 		return true, false
 	}
+	if !exists {
+		if len(s.fails) >= maxFailEntries || now.Sub(s.lastSweep) > 5*time.Minute {
+			s.sweepFailsLocked(now)
+		}
+		f = &failInfo{}
+		s.fails[ip] = f
+	} else if !now.Before(f.until) && now.Sub(f.last) > failEntryTTL {
+		f.n = 0
+	}
+	f.last = now
 	f.n++
 	if f.n >= 5 {
 		d := time.Duration(f.n-4) * 10 * time.Second
 		if d > 10*time.Minute {
 			d = 10 * time.Minute
 		}
-		f.until = time.Now().Add(d)
+		f.until = now.Add(d)
 	}
 	return false, false
 }
@@ -107,7 +202,7 @@ func errJSON(w http.ResponseWriter, code int, msg string) {
 func (s *Server) auth(next func(w http.ResponseWriter, r *http.Request, device string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		ok, blocked := s.checkKey(clientIP(r), key)
+		ok, blocked := s.checkKey(s.clientIP(r), key)
 		if blocked {
 			errJSON(w, http.StatusTooManyRequests, "密钥错误次数太多，请稍后再试")
 			return
@@ -148,7 +243,11 @@ func (s *Server) Handler() http.Handler {
 	}))
 	mux.HandleFunc("/api/pull", s.auth(func(w http.ResponseWriter, r *http.Request, device string) {
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-		recs, last, more := s.store.Since(since, device, 6<<20)
+		skip := device
+		if since == 0 || r.URL.Query().Get("all") == "1" {
+			skip = ""
+		}
+		recs, last, more := s.store.Since(since, skip, 6<<20)
 		writeJSON(w, 200, map[string]any{"store": s.storeID, "rev": last, "more": more, "records": recs, "time": time.Now().UnixMilli()})
 	}))
 	mux.HandleFunc("/api/push", s.auth(func(w http.ResponseWriter, r *http.Request, device string) {

@@ -6,7 +6,7 @@ import Cover from './Cover.vue'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ list: any }>()
-const open = () => go('listdetail', { source: props.list.source, id: String(props.list.id), name: props.list.name, img: props.list.img ?? '' })
+const open = () => go('listdetail', { source: props.list.source, id: String(props.list.id), _name: props.list.name, _img: props.list.img ?? '' })
 </script>
 
 <template>
@@ -28,9 +28,9 @@ const open = () => go('listdetail', { source: props.list.source, id: String(prop
 .pic { position: relative; aspect-ratio: 1; border-radius: 14px; overflow: hidden; box-shadow: var(--shadow-sm); transition: transform .2s, box-shadow .2s; }
 .pic .c { width: 100% !important; height: 100% !important; }
 .list-card:hover .pic { transform: translateY(-4px); box-shadow: var(--shadow); }
-.fav { position: absolute; left: 8px; bottom: 8px; display: flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 10px; background: rgba(0, 0, 0, 0.42); color: #fff; font-size: 11px; backdrop-filter: blur(6px); }
+.fav { position: absolute; left: 8px; bottom: 8px; display: flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 10px; background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 11px; }
 .fav :deep(svg) { color: #ff6f9c; }
-.count, .src { position: absolute; top: 8px; display: flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 10px; background: rgba(0, 0, 0, 0.42); color: #fff; font-size: 11px; backdrop-filter: blur(6px); }
+.count, .src { position: absolute; top: 8px; display: flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 10px; background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 11px; }
 .count { right: 8px; }
 .src { left: 8px; }
 .go { position: absolute; right: 10px; bottom: 10px; width: 38px; height: 38px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: rgba(255, 255, 255, 0.92); color: #2a62ff; opacity: 0; transform: translateY(6px); transition: all .2s; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); }

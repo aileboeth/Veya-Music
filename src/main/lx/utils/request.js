@@ -69,9 +69,11 @@ const buildHttpPromose = (url, options) => {
       if (!obj.requestObj) return obj.isCancelled = true
       cancelHttp(obj.requestObj)
       obj.requestObj = null
-      obj.promise = obj.cancelHttp = null
-      obj.cancelFn(new Error(requestMsg.cancelRequest))
-      obj.cancelFn = null
+      obj.promise = null
+      if (obj.cancelFn) {
+        obj.cancelFn(new Error(requestMsg.cancelRequest))
+        obj.cancelFn = null
+      }
     },
   }
   obj.promise = new Promise((resolve, reject) => {
@@ -82,6 +84,7 @@ const buildHttpPromose = (url, options) => {
       if (err) return reject(err)
       resolve(resp)
     }).then(ro => {
+      if (!obj.cancelFn) return
       obj.requestObj = ro
       if (obj.isCancelled) obj.cancelHttp()
     })

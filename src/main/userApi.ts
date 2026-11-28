@@ -33,6 +33,7 @@ interface Runtime {
 }
 
 const runtimes = new Map<string, Runtime>()
+const lastErrors = new Map<string, string>()
 let onChange: () => void = () => {}
 export const setOnChange = (fn: () => void) => { onChange = fn }
 
@@ -54,7 +55,10 @@ const saveList = (list: SourceMeta[]) => {
 
 export const getStatusList = () => getList().map(m => {
   const rt = runtimes.get(m.id)
-  return { ...m, status: rt ? rt.status : (m.enabled ? 'idle' : 'disabled'), message: rt?.message ?? '' }
+  if (rt) return { ...m, status: rt.status, message: rt.message }
+  if (!m.enabled) return { ...m, status: 'disabled', message: '' }
+  const err = lastErrors.get(m.id)
+  return { ...m, status: err ? 'failed' : 'idle', message: err ?? '' }
 })
 
 const parseMeta = (script: string, fallbackName: string) => {
@@ -97,6 +101,7 @@ export const importScript = (script: string, fileName = '') => {
       throw new Error(`已经有更新的版本 ${exist.version}，跳过了 ${meta.version}`)
     }
     void unload(exist.id)
+    lastErrors.delete(exist.id)
     fs.writeFileSync(scriptPath(exist.id), script)
     Object.assign(exist, meta, { sources: undefined, updateAlert: undefined })
     saveList(list)
@@ -110,6 +115,7 @@ export const importScript = (script: string, fileName = '') => {
 }
 
 export const removeScript = async(id: string) => {
+  lastErrors.delete(id)
   await unload(id)
   try { fs.unlinkSync(scriptPath(id)) } catch {}
   saveList(getList().filter(m => m.id != id))
@@ -120,7 +126,10 @@ export const setEnabled = async(id: string, enabled: boolean) => {
   const item = list.find(m => m.id == id)
   if (!item) return
   item.enabled = enabled
-  if (!enabled) await unload(id)
+  if (!enabled) {
+    lastErrors.delete(id)
+    await unload(id)
+  }
   saveList(list)
 }
 
@@ -136,7 +145,10 @@ const unload = async(id: string) => {
   const rt = runtimes.get(id)
   if (!rt) return
   runtimes.delete(id)
-  if (rt.idleTimer) clearTimeout(rt.idleTimer)
+  if (rt.idleTimer) {
+    clearTimeout(rt.idleTimer)
+    rt.idleTimer = null
+  }
   for (const p of rt.pending.values()) {
     clearTimeout(p.timer)
     p.reject(new Error('音源已卸载'))
@@ -150,6 +162,7 @@ const unload = async(id: string) => {
 const touchIdle = (id: string, rt: Runtime) => {
   if (rt.idleTimer) clearTimeout(rt.idleTimer)
   rt.idleTimer = setTimeout(() => {
+    if (runtimes.get(id) !== rt) return
     // 还有请求没回来就再等一轮
     if (rt.pending.size) touchIdle(id, rt)
     else void unload(id)
@@ -162,11 +175,12 @@ const loadScript = (meta: SourceMeta, transient = false): Runtime => {
     // 听歌要用到它了：转成常驻
     if (!transient && exist.transient) {
       exist.transient = false
-      touchIdle(meta.id, exist)
+      if (exist.status == 'ready') touchIdle(meta.id, exist)
     }
     return exist
   }
 
+  lastErrors.delete(meta.id)
   const rt: Runtime = { host: null, status: 'loading', message: '', init: Promise.resolve(), pending: new Map(), idleTimer: null, transient }
   runtimes.set(meta.id, rt)
 
@@ -177,6 +191,9 @@ const loadScript = (meta: SourceMeta, transient = false): Runtime => {
     } catch {
       rt.status = 'failed'
       rt.message = '脚本文件丢失'
+      lastErrors.set(meta.id, rt.message)
+      if (runtimes.get(meta.id) === rt) runtimes.delete(meta.id)
+      onChange()
       resolve()
       return
     }
@@ -188,13 +205,30 @@ const loadScript = (meta: SourceMeta, transient = false): Runtime => {
       clearTimeout(timer)
       rt.status = ok ? 'ready' : 'failed'
       rt.message = ok ? '' : (msg || '初始化失败')
-      if (ok && info?.sources) {
-        const list = getList()
-        const item = list.find(m => m.id == meta.id)
-        if (item) {
-          item.sources = info.sources
-          save('sources', list)
+      if (ok) {
+        lastErrors.delete(meta.id)
+        if (info?.sources) {
+          const list = getList()
+          const item = list.find(m => m.id == meta.id)
+          if (item) {
+            item.sources = info.sources
+            save('sources', list)
+          }
         }
+        // 初始化可能要十几秒：等初始化完成后再开始空闲倒计时
+        if (runtimes.get(meta.id) === rt) touchIdle(meta.id, rt)
+      } else {
+        if (rt.idleTimer) {
+          clearTimeout(rt.idleTimer)
+          rt.idleTimer = null
+        }
+        if (runtimes.get(meta.id) === rt) {
+          lastErrors.set(meta.id, rt.message)
+          runtimes.delete(meta.id)
+        }
+        const host = rt.host
+        rt.host = null
+        host?.destroy()
       }
       onChange()
       resolve()
@@ -207,6 +241,7 @@ const loadScript = (meta: SourceMeta, transient = false): Runtime => {
         if (!p) return
         rt.pending.delete(requestKey)
         clearTimeout(p.timer)
+        if (runtimes.get(meta.id) === rt) touchIdle(meta.id, rt)
         if (ok) p.resolve(result)
         else p.reject(new Error(message || '请求失败'))
       },
@@ -225,10 +260,12 @@ const loadScript = (meta: SourceMeta, transient = false): Runtime => {
         if (runtimes.get(meta.id) === rt) void unload(meta.id)
       },
     })
+    if (rt.status == 'failed' && rt.host) {
+      const host = rt.host
+      rt.host = null
+      host.destroy()
+    }
   })
-  touchIdle(meta.id, rt)
-  // 初始化可能要十几秒：临时启动的从初始化完成开始计时
-  void rt.init.then(() => { if (runtimes.get(meta.id) === rt) touchIdle(meta.id, rt) })
   onChange()
   return rt
 }
@@ -324,6 +361,7 @@ export const request = async(id: string, data: { source: string, action: string,
   return new Promise<any>((resolve, reject) => {
     const timer = setTimeout(() => {
       rt.pending.delete(requestKey)
+      if (runtimes.get(id) === rt) touchIdle(id, rt)
       reject(new Error('音源请求超时'))
     }, timeout)
     rt.pending.set(requestKey, { resolve, reject, timer })
@@ -344,6 +382,7 @@ export const readScript = (id: string) => {
 /** 收到别的设备的脚本：内容变了才写文件，并让它下次用到时重新初始化 */
 export const writeRemoteScript = (id: string, text: string) => {
   if (readScript(id) == text) return
+  lastErrors.delete(id)
   void unload(id)
   fs.writeFileSync(scriptPath(id), text)
   const item = getList().find(m => m.id == id)
@@ -353,6 +392,7 @@ export const writeRemoteScript = (id: string, text: string) => {
   }
 }
 export const deleteScriptFile = (id: string) => {
+  lastErrors.delete(id)
   void unload(id)
   try { fs.unlinkSync(scriptPath(id)) } catch {}
 }

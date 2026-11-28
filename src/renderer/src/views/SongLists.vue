@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, SOURCES } from '../api'
 import Icon from '../components/Icon.vue'
 import ListCard from '../components/ListCard.vue'
@@ -17,6 +17,8 @@ const tag = ref<{ id: any, name: string } | null>(null)
 const showAllTags = ref(false)
 const state = reactive({ list: [] as any[], page: 0, loading: false, done: false, error: '' })
 let loadToken = 0
+let autoPages = 0
+let fillTimer: any = null
 
 const loadMore = async() => {
   if (state.loading || state.done) return
@@ -39,6 +41,8 @@ const loadMore = async() => {
 }
 const reload = () => {
   loadToken++
+  autoPages = 0
+  clearTimeout(fillTimer)
   Object.assign(state, { list: [], page: 0, loading: false, done: false, error: '' })
   void loadMore()
 }
@@ -68,18 +72,39 @@ const setTag = (t: { id: any, name: string } | null) => {
 // 排序 / 筛选只作用于已经加载的歌单；筛掉太多时自动多加载几页（每次改条件最多 8 页）
 const filter = newListFilter()
 const shown = computed(() => applyListFilter(state.list, filter))
-let autoPages = 0
+const scheduleFillUp = () => {
+  clearTimeout(fillTimer)
+  fillTimer = setTimeout(fillUp, 50)
+}
 watch(() => [filter.sort, filter.minPlay], () => { autoPages = 0; fillUp() })
 const fillUp = () => {
   if (!isFiltering(filter) || state.loading || state.done || state.error || shown.value.length >= 24 || autoPages >= 8) return
   autoPages++
-  void loadMore().then(() => setTimeout(fillUp, 50))
+  void loadMore().then(scheduleFillUp)
 }
-watch(() => state.list.length, () => { if (filter.minPlay) setTimeout(fillUp, 50) })
+watch(() => [state.list.length, state.loading], ([, loading]) => { if (!loading && isFiltering(filter)) scheduleFillUp() })
+onBeforeUnmount(() => clearTimeout(fillTimer))
 
 const onScroll = (e: Event) => {
   const el = e.target as HTMLElement
   if (el.scrollHeight - el.scrollTop - el.clientHeight < 500) void loadMore()
+}
+
+const normalizePlaylistId = (platform: string, raw: string) => {
+  const text = raw.trim()
+  const url = /https?:\/\/[^\s"'<>`“”‘’—…·\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+/i.exec(text)?.[0].replace(/[)\]}.,;!]+$/, '') ?? text
+  const pick = (rxp: RegExp) => rxp.exec(url)?.[1]
+  switch (platform) {
+    case 'wy': return pick(/[?&]id=(\d+)/) ?? pick(/\/playlist\/(\d+)/) ?? url
+    case 'tx': return pick(/\/playlist\/(\d+)/) ?? pick(/taoge[^?]*\?(?:.*&)?id=(\d+)/) ?? url
+    case 'kw': return pick(/\/playlist(?:_detail)?\/(\d+)/) ?? pick(/[?&]pid=(\d+)/) ?? url
+    case 'mg': return pick(/[?&](?:playlistId|id)=(\d+)/) ?? pick(/\/playlist\/(\d+)/) ?? url
+    case 'kg': {
+      const id = pick(/\/special\/single\/(\d+)/) ?? pick(/\/plist\/list\/(\d+)/)
+      return id ? `id_${id}` : url
+    }
+  }
+  return url
 }
 
 /** 通过歌单链接或 ID 打开歌单 */
@@ -87,7 +112,7 @@ const openByLink = async() => {
   const input = await promptDialog(`打开${SOURCES.find(s => s.id == source.value)!.name}歌单`, '', '粘贴歌单分享链接或歌单 ID')
   if (!input) return
   toast('正在打开歌单…')
-  go('listdetail', { source: source.value, id: input.trim(), name: '', img: '' })
+  go('listdetail', { source: source.value, id: normalizePlaylistId(source.value, input) })
 }
 </script>
 

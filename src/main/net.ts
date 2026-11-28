@@ -46,7 +46,8 @@ export const agentFor = (url: string) => {
 }
 
 let confKey = ''
-let sessionKey = ''
+let musicProxyKey = ''
+let updateProxyKey = ''
 let onNodeProxyChange: () => void = () => {}
 let notice: (text: string, type: 'error' | 'success') => void = () => {}
 export const setProxyHandlers = (onNodeChange: () => void, onNotice: (text: string, type: 'error' | 'success') => void) => {
@@ -70,31 +71,40 @@ const detectSystemProxy = async() => {
 }
 
 const sync = async() => {
+  const snap = confKey
   const c = proxyConf()
-  const first = !sessionKey
-  const key = JSON.stringify([c, customDown])
-  if (key != sessionKey) {
-    sessionKey = key
-    const fixed = { mode: 'fixed_servers' as const, proxyRules: `http://${c.host}:${c.port}`, proxyBypassRules: '<local>' }
-    const direct = { mode: 'direct' as const }
-    const system = { mode: 'system' as const }
-    const custom = c.mode == 'custom' && !customDown
-    const forUpdate = custom ? fixed : c.mode == 'system' ? system : direct
-    const forMusic = custom && c.scope == 'all' ? fixed : c.mode == 'system' ? system : direct
-    const set = async(ses: Electron.Session, conf: Electron.ProxyConfig) => {
-      try {
-        await ses.setProxy(conf)
-        if (!first) await ses.closeAllConnections()
-      } catch (err) {
-        console.error('[proxy]', err)
-      }
+  const first = !musicProxyKey && !updateProxyKey
+  const fixed = { mode: 'fixed_servers' as const, proxyRules: `http://${c.host}:${c.port}`, proxyBypassRules: '<local>' }
+  const direct = { mode: 'direct' as const }
+  const system = { mode: 'system' as const }
+  const custom = c.mode == 'custom' && !customDown
+  const forUpdate = custom ? fixed : c.mode == 'system' ? system : direct
+  const forMusic = custom && c.scope == 'all' ? fixed : c.mode == 'system' ? system : direct
+  const mKey = JSON.stringify(forMusic)
+  const uKey = JSON.stringify(forUpdate)
+  const set = async(ses: Electron.Session, conf: Electron.ProxyConfig, close: boolean) => {
+    try {
+      await ses.setProxy(conf)
+      if (close) await ses.closeAllConnections()
+    } catch (err) {
+      console.error('[proxy]', err)
     }
-    await Promise.all([
-      set(session.defaultSession, forMusic),
-      set(session.fromPartition('electron-updater', { cache: false }), forUpdate),
-    ])
   }
-  systemProxy = c.mode == 'system' ? await detectSystemProxy() : null
+  const jobs: Promise<void>[] = []
+  if (mKey != musicProxyKey) {
+    const changed = !!musicProxyKey
+    musicProxyKey = mKey
+    jobs.push(set(session.defaultSession, forMusic, changed))
+  }
+  if (uKey != updateProxyKey) {
+    const changed = !!updateProxyKey
+    updateProxyKey = uKey
+    jobs.push(set(session.fromPartition('electron-updater', { cache: false }), forUpdate, changed))
+  }
+  if (jobs.length) await Promise.all(jobs)
+  const detected = c.mode == 'system' ? await detectSystemProxy() : null
+  if (snap != confKey) return
+  systemProxy = detected
 
   const node = nodeProxy()
   const host = node?.host ?? ''
@@ -108,9 +118,11 @@ const sync = async() => {
 
 /** 定时检查：系统代理有没有开/关、固定端口还通不通 */
 const check = async() => {
+  const snap = confKey
   const c = proxyConf()
   if (c.mode == 'custom') {
     const down = !await tcpAlive(c.host, c.port)
+    if (snap != confKey) return
     if (down != customDown) {
       customDown = down
       if (down) notice(`代理 ${c.host}:${c.port} 连不上，已临时改为直连。请确认代理软件已经打开`, 'error')

@@ -42,7 +42,7 @@ object Downloads {
         val id = a.getString("id")
         val base = a.getString("base")
         var ext = a.optString("ext", "mp3")
-        val call = Net.playerClient().newCall(Request.Builder().url(a.getString("url"))
+        val call = Net.client("music", true, 45_000, callTimeoutMs = 0L).newCall(Request.Builder().url(a.getString("url"))
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36").build())
         calls[id] = call
         var uri: Uri? = null

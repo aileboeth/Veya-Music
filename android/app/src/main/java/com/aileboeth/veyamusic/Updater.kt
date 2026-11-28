@@ -19,7 +19,7 @@ object Updater {
         var last: Exception? = null
         for (i in 0 until urls.length()) {
             try {
-                val call = Net.client("update", true, 120_000).newCall(Request.Builder().url(urls.getString(i)).build())
+                val call = Net.client("update", true, 60_000, callTimeoutMs = 0L).newCall(Request.Builder().url(urls.getString(i)).build())
                 call.execute().use { resp ->
                     if (resp.code != 200) throw IllegalStateException("服务器返回 ${resp.code}")
                     val body = resp.body ?: throw IllegalStateException("没有内容")
@@ -60,7 +60,7 @@ object Updater {
         val ctx = VeyaApp.instance
         if (!ctx.packageManager.canRequestPackageInstalls()) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            throw IllegalStateException("请先允许 Veya Music「安装未知应用」，然后再点一次安装")
+            throw IllegalStateException("NEED_PERMISSION:请先允许 Veya Music「安装未知应用」，开启后返回再点一次「重启更新」")
         }
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", File(path))
         ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")

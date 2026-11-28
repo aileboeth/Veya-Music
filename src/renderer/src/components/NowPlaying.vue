@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 全屏播放页：大封面 + 滚动歌词（逐字填色、远处的句子虚化、间奏圆点）
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { on, qualityName, sourceName, thumb } from '../api'
 import { isLoved, toggleLove } from '../lists'
 import { getTime, player, seek, startRadio } from '../player'
@@ -21,18 +21,23 @@ const cycle = <K extends 'layout' | 'visual'>(key: K, values: string[]) => {
 }
 const coverSize = computed(() => np.value.layout == 'center' ? 176 : np.value.visual == 'ring' ? 270 : 300)
 const ring = computed(() => np.value.visual == 'ring')
+const bgStyle = computed(() => player.cover ? { backgroundImage: `url("${thumb(player.cover, 300).replace(/["\\]/g, '\\$&')}")` } : {})
 /** 唱过的字用纯白点亮（页面底色是封面的颜色，白字最清楚） */
 const WHITE = ['#ffffff', '#ffffff']
 
 /** 主窗口看得见吗（最小化 / 收到托盘时停掉律动和动画） */
 const winVisible = ref(true)
-on('win:visible', (v: boolean) => { winVisible.value = v })
+const offVisible = on('win:visible', (v: boolean) => { winVisible.value = v })
 
 const lyricEl = ref<HTMLElement | null>(null)
 let userScrollAt = 0
 /** 用户正在自己翻歌词：先别虚化，方便看 */
 const browsing = ref(false)
 let browseTimer: any = null
+onBeforeUnmount(() => {
+  offVisible()
+  clearTimeout(browseTimer)
+})
 const onWheel = () => {
   userScrollAt = Date.now()
   browsing.value = true
@@ -107,7 +112,7 @@ const searchSinger = () => {
 <template>
   <Transition name="rise">
     <div v-if="player.showNowPlaying && player.song" class="now" :class="{ frozen: !winVisible }">
-      <div class="bg" :style="player.cover ? { backgroundImage: `url(${thumb(player.cover, 300)})` } : {}" />
+      <div class="bg" :style="bgStyle" />
       <div class="scrim" />
       <!-- 两团慢慢漂的彩色光：给玻璃面板后面一点可以「透」出来的东西 -->
       <div class="orb a" /><div class="orb b" />
@@ -154,7 +159,7 @@ const searchSinger = () => {
                   title="点击跳转到这一句" @click="userScrollAt = 0; browsing = false; seek(line.time)"
                 >
                   <div class="txt">
-                    <KaraokeLine :text="line.text" :words="line.words" :start="line.time" :dur="line.dur" :active="i == player.lyricIndex && winVisible" :get-time="getTime" :stops="WHITE" />
+                    <KaraokeLine :text="line.text" :words="line.words" :start="line.time" :dur="line.dur" :active="i == player.lyricIndex && winVisible" :playing="player.playing" :time="i == player.lyricIndex ? player.time : undefined" :get-time="getTime" :stops="WHITE" />
                   </div>
                   <div v-if="line.trans && settings.showTranslation" class="trans">{{ line.trans }}</div>
                 </div>
@@ -228,7 +233,8 @@ header .pill:hover { color: var(--accent); background: var(--panel-strong); }
 /* 间奏圆点：轮到的时候展开，过了就收起来 */
 .gap { height: 0; opacity: 0; overflow: hidden; padding: 0 18px; transition: height .5s cubic-bezier(.2, .9, .25, 1), opacity .4s; }
 .gap.on { height: 56px; opacity: 1; }
-.dots { display: flex; align-items: center; gap: 9px; height: 56px; animation: breathe 2.4s ease-in-out infinite; transform-origin: 30px center; }
+.gap.on .dots { animation: breathe 2.4s ease-in-out infinite; }
+.dots { display: flex; align-items: center; gap: 9px; height: 56px; transform-origin: 30px center; }
 .dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--text); opacity: .25; transition: opacity .3s, transform .3s; }
 @keyframes breathe { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.08); } }
 .no-lyric { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text3); font-size: 16px; }

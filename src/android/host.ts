@@ -1,6 +1,6 @@
 // 手机版的「主进程」：和电脑版 src/main/index.ts 提供同一套 window.veya.invoke 方法，
 // 搜索、歌单、换源、推荐、同步等逻辑直接复用电脑版模块（通过 shims 跑在 WebView 里）
-import { flushAll, load, save, version as dataVersion } from '../main/store'
+import { bumpVersion, flushAll, load, save, version as dataVersion } from '../main/store'
 import * as userApi from '../main/userApi'
 import * as music from '../main/music'
 import * as rec from '../main/recommend'
@@ -27,6 +27,7 @@ const lyricConf = () => ({ fontSize: 22, locked: false, color: 'aurora', mode: '
 const saveLyricConf = (patch: any) => {
   const s = settings()
   s.desktopLyric = { ...lyricConf(), ...patch }
+  bumpVersion('settings')
   save('settings', s)
   emit('settings:changed', s)
   void call('overlay.conf', s.desktopLyric).catch(() => {})
@@ -150,6 +151,7 @@ const api: Record<string, (...args: any[]) => any> = {
 
   'player.state': () => {},
   'player.sleep': (opts: any) => call('player.sleep', opts),
+  'sleep.set': (opts: any) => call('player.sleep', opts),
 
   'lyric.toggle': async(open?: boolean) => {
     const want = open ?? !overlayOpen
@@ -237,30 +239,43 @@ sync.initSync({
   state: st => emit('sync:state', st),
   data: keys => {
     for (const key of keys) {
-      if (key == 'settings') emit('settings:changed', load('settings', {}))
-      else emit('data:changed', key)
+      if (key == 'settings') {
+        emit('settings:changed', load('settings', {}))
+        void call('overlay.conf', lyricConf()).catch(() => {})
+        applyLockLyric()
+      } else emit('data:changed', key)
     }
   },
   np: (device, st) => emit('sync:np', device, st),
   cmd: msg => emit('sync:cmd', msg),
 })
-updater.initUpdater(state => emit('update:state', state), () => {})
+updater.initUpdater(state => {
+  emit('update:state', state)
+  if (state.status == 'downloaded' && state.message) emit('app:toast', state.message, 'info', 6000)
+}, () => {})
 setTimeout(() => userApi.warmup(), 1500)
 userApi.setOnUpdateAlert(name => emit('app:toast', '音源「' + name + '」提示有新版本，可以到 设置 → 音源 里更新', 'success'))
 setTimeout(() => void userApi.checkUpdates(), 30_000)
 
-// 状态栏 / 导航栏占的高度 → 页面的 --safe-top / --safe-bottom
+// 状态栏 / 导航栏 / 横屏刘海占的高度与边距 → 页面的 --safe-* / --inset-*
 const applyInsets = (i: any) => {
   if (!i) return
   const st = document.documentElement.style
   st.setProperty('--safe-top', `${i.top ?? 0}px`)
   st.setProperty('--safe-bottom', `${i.bottom ?? 0}px`)
+  st.setProperty('--inset-left', `${i.left ?? 0}px`)
+  st.setProperty('--inset-right', `${i.right ?? 0}px`)
+  st.setProperty('--safe-left', `${i.left ?? 0}px`)
+  st.setProperty('--safe-right', `${i.right ?? 0}px`)
 }
 onNative('insets', applyInsets)
 void call('ui.insets').then(applyInsets).catch(() => {})
 
-// 定时关闭到点了（原生播放器已经暂停）
-onNative('sleep', () => emit('sleep:done'))
+// 定时关闭到点了（原生播放器已经暂停，或进入「放完这首再停」）
+onNative('sleep', (e: any) => {
+  if (e?.type == 'sleepWaiting' || e?.waiting) emit('sleep:waiting')
+  else emit('sleep:done')
+})
 // 锁屏 / 通知栏 / 车载蓝牙显示歌词
 const applyLockLyric = () => N.player('lockLyric', JSON.stringify({ on: !!settings().lockLyric }))
 applyLockLyric()
@@ -279,7 +294,10 @@ onNative('app', (e: any) => {
   if (e?.type == 'pause') flushAll()
 })
 onNative('player', (e: any) => {
-  if (e?.type != 'playing' || !!e.value == nativePlaying) return
-  nativePlaying = !!e.value
+  const next = e?.type == 'playing' ? !!e.value
+    : e?.type == 'sync' ? !!e.playing
+      : (e?.type == 'ended' || e?.type == 'error') ? false : null
+  if (next == null || next == nativePlaying) return
+  nativePlaying = next
   sync.setActivity({ foreground: appVisible, playing: nativePlaying })
 })

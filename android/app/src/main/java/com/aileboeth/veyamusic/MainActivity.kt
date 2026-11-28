@@ -25,6 +25,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CompletableFuture
 
 class MainActivity : ComponentActivity() {
@@ -75,14 +76,19 @@ class MainActivity : ComponentActivity() {
     /** 把 WebView 放进界面（页面进程被系统杀掉重建后也调用这里） */
     fun reattachWeb() {
         val wv = WebHost.attach(this)
-        root.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        if (wv.parent !== root) {
+            root.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
     }
 
     fun insets(): JSONObject = insetsJson
 
     override fun onStart() {
         super.onStart()
+        current = this
+        if (!WebHost.isAttachedTo(this)) reattachWeb()
         PlayerHub.visible = true
+        PlayerHub.checkSleep()
         WebHost.emit("app", JSONObject().put("type", "visible").put("visible", true))
         // 连上播放服务：开始放歌时由 Media3 把它切成前台服务（通知栏、锁屏控制）
         controller = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java))).buildAsync()
@@ -90,18 +96,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        PlayerHub.visible = false
-        WebHost.emit("app", JSONObject().put("type", "visible").put("visible", false))
+        if (current === this && WebHost.isAttachedTo(this)) {
+            PlayerHub.visible = false
+            WebHost.emit("app", JSONObject().put("type", "visible").put("visible", false))
+        }
         controller?.let { MediaController.releaseFuture(it) }
         controller = null
     }
 
     override fun onPause() {
         super.onPause()
-        WebHost.emit("app", JSONObject().put("type", "pause"))
+        if (current === this) WebHost.emit("app", JSONObject().put("type", "pause"))
     }
 
     override fun onDestroy() {
+        pendingScan?.complete(null)
+        pendingScan = null
+        pendingPick?.complete(JSONArray())
+        pendingPick = null
         WebHost.detach(this)
         if (current === this) current = null
         super.onDestroy()
@@ -147,14 +159,35 @@ class MainActivity : ComponentActivity() {
         val binary = pickBinary
         VeyaApp.io.execute {
             val out = JSONArray()
+            val maxBytes = 10 * 1024 * 1024
             for (uri in uris) {
                 try {
                     var name = uri.lastPathSegment ?: "file"
-                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) name = c.getString(0) ?: name
+                    var knownSize = -1L
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            c.getString(0)?.let { name = it }
+                            if (!c.isNull(1)) knownSize = c.getLong(1)
+                        }
                     }
-                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
-                    if (bytes.size > 10 * 1024 * 1024) continue
+                    if (knownSize > maxBytes) continue
+                    val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                        val bos = ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        var tooBig = false
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                tooBig = true
+                                break
+                            }
+                            bos.write(buf, 0, n)
+                        }
+                        if (tooBig) null else bos.toByteArray()
+                    } ?: continue
                     val o = JSONObject().put("name", name)
                     if (binary) o.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP)) else o.put("text", String(bytes, Charsets.UTF_8))
                     out.put(o)

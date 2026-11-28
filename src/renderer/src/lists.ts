@@ -26,28 +26,40 @@ const raw = (songs: Song[]) => songs.map(s => markRaw({ ...s, _reason: undefined
 
 // 版本号：歌单被同步改写过以后，拿着旧版本号的保存会被主进程拒绝（避免覆盖掉刚同步来的歌）
 let ver = 0
-let reloading = false
+let reloadDepth = 0
+let reloadSeq = 0
 const reloadLists = async() => {
-  const r = await api<{ value: MyList[], v: number }>('data.loadV', 'lists', [])
-  reloading = true
-  ver = r.v
-  lists.splice(0, lists.length, ...(r.value ?? []).map(l => ({ ...l, songs: raw(l.songs ?? []) })))
-  if (!lists.some(l => l.id == 'love')) lists.unshift({ id: 'love', name: '我喜欢', songs: [], createdAt: Date.now() })
-  await nextTick()
-  reloading = false
+  const seq = ++reloadSeq
+  const r = await api<{ value: MyList[], v: number }>('data.loadV', 'lists', []).catch(() => null)
+  if (!r || seq != reloadSeq || r.v < ver) return
+  reloadDepth++
+  try {
+    ver = r.v
+    lists.splice(0, lists.length, ...(r.value ?? []).map(l => ({ ...l, songs: raw(l.songs ?? []) })))
+    if (!lists.some(l => l.id == 'love')) lists.unshift({ id: 'love', name: '我喜欢', songs: [], createdAt: Date.now() })
+    await nextTick()
+  } finally {
+    reloadDepth--
+  }
 }
 
 export const initLists = async() => {
   await reloadLists()
   loaded = true
-  watch(lists, () => { if (loaded && !reloading) void api('data.save', 'lists', lists, ver) }, { deep: true })
+  watch(lists, () => { if (loaded && reloadDepth == 0) void api('data.save', 'lists', lists, ver).catch(() => {}) }, { deep: true })
   on('data:changed', (key: string) => { if (key == 'lists') void reloadLists() })
 }
 
 export const getList = (id: string) => lists.find(l => l.id == id)
 
 export const createList = (name: string, songs: Song[] = [], extra: Partial<MyList> = {}) => {
-  const list: MyList = { id: `list_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, name: name.trim().slice(0, 60) || '新建歌单', songs: raw(songs), createdAt: Date.now(), ...extra }
+  const seen = new Set<string>()
+  const uniq = songs.filter(s => {
+    if (!s?.id || seen.has(s.id)) return false
+    seen.add(s.id)
+    return true
+  })
+  const list: MyList = { id: `list_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, name: name.trim().slice(0, 60) || '新建歌单', songs: raw(uniq), createdAt: Date.now(), ...extra }
   lists.push(list)
   return lists[lists.length - 1]
 }
@@ -118,8 +130,8 @@ export const importLists = (imported: Array<{ id: string, name: string, source?:
     else target = lists.find(l => l.id != 'love' && ((item.sourceListId && l.sourceListId == item.sourceListId && l.source == item.source) || l.name == item.name))
     if (target) songCount += addSongs(target.id, item.songs)
     else {
-      createList(item.name, item.songs, { source: item.source, sourceListId: item.sourceListId })
-      songCount += item.songs.length
+      const created = createList(item.name, item.songs, { source: item.source, sourceListId: item.sourceListId })
+      songCount += created.songs.length
     }
     listCount++
   }

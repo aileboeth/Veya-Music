@@ -14,6 +14,7 @@ import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 页面调用的原生接口（window.VeyaNative）。
@@ -22,7 +23,13 @@ import java.util.concurrent.TimeUnit
  */
 object Bridge {
     private val results = ConcurrentHashMap<String, String>()
+    private val generation = AtomicLong(0L)
     private val root: File by lazy { VeyaApp.instance.filesDir.canonicalFile }
+
+    fun clearResults() {
+        generation.incrementAndGet()
+        results.clear()
+    }
 
     /** 把页面给的相对路径变成文件，不允许跳出应用私有目录 */
     private fun file(path: String): File {
@@ -51,6 +58,7 @@ object Bridge {
 
     @JavascriptInterface
     fun call(id: String, method: String, args: String?) {
+        val gen = generation.get()
         VeyaApp.io.execute {
             val out = try {
                 val parsed: Any? = when {
@@ -64,6 +72,7 @@ object Bridge {
                 val cause = e.cause ?: e
                 JSONObject().put("ok", false).put("error", cause.message ?: cause.javaClass.simpleName)
             }
+            if (generation.get() != gen) return@execute
             results[id] = out.toString()
             WebHost.ready(id)
         }

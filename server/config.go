@@ -66,12 +66,20 @@ func loadConfig(path string) (*Config, error) {
 }
 
 func (c *Config) save() error {
-	b, _ := json.MarshalIndent(c, "", "  ")
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
 	tmp := c.path + ".tmp"
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.path)
+	preserveOwner(c.path, tmp)
+	if err := os.Rename(tmp, c.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func randomKey() string {

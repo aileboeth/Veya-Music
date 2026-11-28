@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, on, type Song } from '../api'
 import Cover from '../components/Cover.vue'
 import Icon from '../components/Icon.vue'
@@ -26,14 +26,15 @@ const BOARDS = [
 const dailySource = { type: 'daily', name: '每日推荐', route: { name: 'daily', params: {} } }
 watch(dislikeVersion, () => void api('rec.daily').then(r => { daily.value = r }).catch(() => {}))
 
+const today = ref(new Date())
 const greeting = computed(() => {
-  const h = new Date().getHours()
+  const h = today.value.getHours()
   return h < 5 ? '夜深了' : h < 11 ? '早上好' : h < 13 ? '中午好' : h < 18 ? '下午好' : '晚上好'
 })
-const today = new Date()
+const clockTimer = setInterval(() => { today.value = new Date() }, 60_000)
 
 const load = async() => {
-  void api<any[]>('source.list').then(l => { hasSource.value = l.some(s => s.enabled) })
+  void api<any[]>('source.list').then(l => { hasSource.value = l.some(s => s.enabled) }).catch(() => {})
   void api('rec.daily').then(r => { daily.value = r }).catch(() => {}).finally(() => { dailyLoading.value = false })
   void api('rec.discover').then(r => { info.value = r }).catch(() => {})
   void Promise.all(BOARDS.map(b => api('board.detail', b.id).then(r => ({ ...b, songs: r.list.slice(0, 4) })).catch(() => null)))
@@ -42,23 +43,37 @@ const load = async() => {
 onMounted(load)
 let lastLoad = Date.now()
 onActivated(() => {
+  today.value = new Date()
   // 隔一段时间回到发现页时刷新（每日推荐由主进程按天缓存）
   if (Date.now() - lastLoad > 30 * 60_000) {
     lastLoad = Date.now()
     void load()
   }
 })
-on('sources:changed', (l: any[]) => { hasSource.value = l.some(s => s.enabled) })
+const offSources = on('sources:changed', (l: any[]) => { hasSource.value = l.some(s => s.enabled) })
+onBeforeUnmount(() => {
+  offSources()
+  clearInterval(clockTimer)
+})
 
-const playDaily = (index = 0) => {
+const toggleDaily = () => {
   if (!daily.value?.songs.length) return
-  if (player.source?.type == 'daily' && index == 0) return toggle()
-  playList(daily.value.songs, index, dailySource)
+  if (player.source?.type == 'daily') return toggle()
+  playList(daily.value.songs, 0, dailySource)
+}
+const playDaily = (index = 0) => {
+  const songs = daily.value?.songs
+  if (!songs?.length) return
+  const song = songs[index]
+  if (song && player.song?.id == song.id) return toggle()
+  playList(songs, index, dailySource)
 }
 const dailyPlaying = computed(() => player.source?.type == 'daily' && player.playing)
 const radioPlaying = computed(() => player.source?.name == '私人电台' && player.playing)
 const playBoard = (b: { id: string, name: string }, index: number) => {
-  void api('board.detail', b.id).then(r => playList(r.list, index, { type: 'board', name: b.name, route: { name: 'boards', params: { source: b.id.split('__')[0], id: b.id } } }))
+  void api('board.detail', b.id)
+    .then(r => playList(r.list, index, { type: 'board', name: b.name, route: { name: 'boards', params: { source: b.id.split('__')[0], id: b.id } } }))
+    .catch(() => {})
 }
 </script>
 
@@ -83,7 +98,7 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
         <div class="covers">
           <Cover v-for="s in (daily?.songs ?? []).slice(0, 4)" :key="s.id" :src="s.img" :text="s.name" :size="46" :radius="10" />
         </div>
-        <button class="hero-play" :title="dailyPlaying ? '暂停' : '播放每日推荐'" @click.stop="playDaily(0)"><Icon :name="dailyPlaying ? 'pause' : 'play'" :size="24" /></button>
+        <button class="hero-play" :title="dailyPlaying ? '暂停' : '播放每日推荐'" @click.stop="toggleDaily"><Icon :name="dailyPlaying ? 'pause' : 'play'" :size="24" /></button>
       </div>
       <div class="hero radio" @click="startPersonalRadio()">
         <div class="waves"><i v-for="n in 5" :key="n" :class="{ on: radioPlaying }" /></div>

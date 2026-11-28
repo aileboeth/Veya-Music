@@ -5,7 +5,7 @@ import Cover from '../components/Cover.vue'
 import Icon from '../components/Icon.vue'
 import Page from '../components/Page.vue'
 import SongList from '../components/SongList.vue'
-import { countRemoved, getList, removeList } from '../lists'
+import { countRemoved, getList, removeList, removeSongs } from '../lists'
 import { enqueue, playList } from '../player'
 import { settings } from '../settings'
 import { download } from '../songMenu'
@@ -100,8 +100,12 @@ const more = (e: MouseEvent) => {
       if (name) l.name = name.slice(0, 60)
     } },
     ...(l.removed?.length && l.sourceListId ? [{ label: `找回删掉的歌（${l.removed.length} 首）…`, icon: 'refresh', action: () => void sync(true) }] : []),
-    { label: '清空歌单', icon: 'trash', danger: true, disabled: !songs.value.length, action: async() => {
-      if (await confirmDialog(`清空「${l.name}」？`, `将移除全部 ${songs.value.length} 首歌，此操作不能撤销。`, { okText: '清空', danger: true })) l.songs = []
+    { label: '清空歌单', icon: 'trash', danger: true, disabled: !allSongs.value.length, action: async() => {
+      const total = l.songs.length
+      if (!total) return
+      if (await confirmDialog(`清空「${l.name}」？`, `将移除全部 ${total} 首歌，此操作不能撤销。`, { okText: '清空', danger: true })) {
+        removeSongs(l.id, l.songs.map(s => s.id))
+      }
     } },
     { label: '删除歌单', icon: 'trash', danger: true, disabled: l.id == 'love', action: async() => {
       if (!await confirmDialog(`删除歌单「${l.name}」？`, '此操作不能撤销。', { okText: '删除', danger: true })) return

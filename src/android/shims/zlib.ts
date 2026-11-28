@@ -13,7 +13,10 @@ const run = (data: any, opts: any, raw: boolean, gzip = false): Buffer => {
   const chunks: Uint8Array[] = []
   const inf = new pako.Inflate({ raw })
   inf.onData = (chunk: any) => { chunks.push(chunk) }
-  inf.onEnd = () => {}
+  inf.onEnd = (status: number) => {
+    inf.err = status
+    inf.msg = (inf as any).strm?.msg ?? ''
+  }
   inf.push(input, constants.Z_SYNC_FLUSH)
   // pako 只在输出缓冲区写满或者数据结束时才交出数据：剩下已经解出来的部分还在缓冲区里
   const strm = (inf as any).strm
