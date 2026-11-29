@@ -59,20 +59,42 @@ const retry = async<T>(fn: () => Promise<T>, times = 2): Promise<T> => {
   throw lastErr
 }
 
-// ---------- 带过期时间的内存缓存 ----------
+// ---------- 带过期时间的内存缓存 + 平台单例请求串行队列 ----------
 const memCache = new Map<string, { t: number, v: any }>()
+const inFlightCache = new Map<string, Promise<any>>()
 const cached = async<T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T> => {
   const hit = memCache.get(key)
   if (hit && Date.now() - hit.t < ttl) return hit.v
-  const v = await fn()
-  memCache.set(key, { t: Date.now(), v })
-  if (memCache.size > 400) {
-    const now = Date.now()
-    for (const [k, c] of memCache) if (now - c.t > 30 * 60_000) memCache.delete(k)
-  }
-  return v
+  const inflight = inFlightCache.get(key)
+  if (inflight) return inflight as Promise<T>
+  const p = fn().then(v => {
+    memCache.set(key, { t: Date.now(), v })
+    if (memCache.size > 400) {
+      const now = Date.now()
+      for (const [k, c] of memCache) if (now - c.t > 30 * 60_000) memCache.delete(k)
+    }
+    return v
+  }).finally(() => {
+    if (inFlightCache.get(key) === p) inFlightCache.delete(key)
+  })
+  inFlightCache.set(key, p)
+  return p
 }
 const MIN = 60_000
+
+// 5 个平台的 songList.getList / getTags 内部把 _requestObj 挂在单例上，并发调用会互相 cancelHttp()；
+// 这里按平台串行化，防止推荐/探索和界面浏览同时拉歌单时互相取消
+const platformQueues = new Map<string, Promise<any>>()
+const enqueuePlatform = <T>(queueKey: string, fn: () => Promise<T>): Promise<T> => {
+  const prev = platformQueues.get(queueKey) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const tail = next.then(
+    () => { if (platformQueues.get(queueKey) === tail) platformQueues.delete(queueKey) },
+    () => { if (platformQueues.get(queueKey) === tail) platformQueues.delete(queueKey) },
+  )
+  platformQueues.set(queueKey, tail)
+  return next
+}
 
 // ---------- 搜索 ----------
 export const searchMusic = (source: string, text: string, page = 1, limit = 30) =>
@@ -106,17 +128,21 @@ export const hotSearch = () => cached('hotSearch', 30 * MIN, async() => {
 })
 
 // ---------- 歌单 ----------
-export const songListMeta = (source: string) => cached(`sl_meta_${source}`, 60 * MIN, async() => {
-  const tags: any = await withTimeout(sdk[source].songList.getTags(), 15_000).catch(() => ({ tags: [], hotTag: [] }))
-  return { sortList: sdk[source].songList.sortList, tags: tags.tags ?? [], hotTag: tags.hotTag ?? [] }
-})
+export const songListMeta = (source: string) => cached(`sl_meta_${source}`, 60 * MIN, () =>
+  enqueuePlatform(`sl_tags_${source}`, async() => {
+    const tags: any = await withTimeout(sdk[source].songList.getTags(), 15_000).catch(() => ({ tags: [], hotTag: [] }))
+    return { sortList: sdk[source].songList.sortList, tags: tags.tags ?? [], hotTag: tags.hotTag ?? [] }
+  }),
+)
 
 export const songLists = (source: string, sortId: any, tagId: any, page = 1) =>
-  cached(`sl_list_${source}_${sortId}_${tagId}_${page}`, 20 * MIN, () => retry(async() => {
-    const sort = sortId ?? sdk[source].songList.sortList[0].id
-    const r: any = await withTimeout(sdk[source].songList.getList(sort, tagId ?? '', page), 15_000)
-    return { list: r.list ?? [], total: r.total ?? 0, limit: r.limit ?? 30, page, source }
-  }))
+  cached(`sl_list_${source}_${sortId}_${tagId}_${page}`, 20 * MIN, () =>
+    enqueuePlatform(`sl_list_${source}`, () => retry(async() => {
+      const sort = sortId ?? sdk[source].songList.sortList[0].id
+      const r: any = await withTimeout(sdk[source].songList.getList(sort, tagId ?? '', page), 15_000)
+      return { list: r.list ?? [], total: r.total ?? 0, limit: r.limit ?? 30, page, source }
+    })),
+  )
 
 export const searchSongLists = (source: string, text: string, page = 1, limit = 20) =>
   cached(`sl_search_${source}_${text}_${page}_${limit}`, 20 * MIN, async() => {
@@ -125,8 +151,16 @@ export const searchSongLists = (source: string, text: string, page = 1, limit = 
   })
 
 /** 获取歌单全部歌曲（自动翻页）。id 也可以是歌单链接 */
-export const songListDetail = (source: string, id: string, maxSongs = 3000) =>
-  cached(`sl_detail_${source}_${id}`, 15 * MIN, async() => {
+export const songListDetail = async(source: string, id: string, maxSongs = 3000) => {
+  const fullKey = `sl_detail_${source}_${id}_3000`
+  const fullHit = memCache.get(fullKey)
+  if (fullHit && Date.now() - fullHit.t < 15 * MIN) {
+    const v = fullHit.v
+    if (v.list?.length >= maxSongs || (v.total > 0 && v.list?.length >= v.total)) {
+      return maxSongs < v.list.length ? { ...v, list: v.list.slice(0, maxSongs) } : v
+    }
+  }
+  const res = await cached(`sl_detail_${source}_${id}_${maxSongs}`, 15 * MIN, async() => {
     const first: any = await retry(() => withTimeout(sdk[source].songList.getListDetail(id, 1), 25_000))
     let list = [...(first.list ?? [])]
     const total = Math.min(first.total ?? list.length, maxSongs)
@@ -140,6 +174,12 @@ export const songListDetail = (source: string, id: string, maxSongs = 3000) =>
     }
     return { list: normSongs(list), info: first.info ?? {}, total: first.total ?? list.length, source, id }
   })
+  // 若该次请求已经拿全整张歌单（未被 maxSongs 截断），同步写进默认缓存避免用户点开同一歌单时重复请求
+  if (maxSongs < 3000 && res.total > 0 && res.list.length >= res.total) {
+    memCache.set(fullKey, { t: Date.now(), v: res })
+  }
+  return res
+}
 
 // ---------- 排行榜 ----------
 export const boards = (source: string) => cached(`boards_${source}`, 120 * MIN, async() => {
@@ -224,6 +264,57 @@ const pairScore = (key: string) => {
   return (st.ms || 4000) / rate * (1 + 4 * Math.min(1, badRate)) + slow
 }
 const autoOrder = () => load<any>('settings', {}).sourceOrder != 'manual'
+
+/**
+ * 各平台在本机上的可播放可靠度评分（0~1，越高越稳越快）。
+ * 供推荐引擎优先挑本机播放稳定的平台版本，减少切源等待和失败。
+ */
+export const getSourceScores = (): Record<string, number> => {
+  const scripts = userApi.getList().filter(m => m.enabled)
+  const stats = pairStats()
+  const speed = load<{ t: number, results: SpeedResults }>('sourceSpeed', { t: 0, results: {} }).results ?? {}
+  const now = Date.now()
+  const out: Record<string, number> = {}
+  for (const { id: src } of SOURCES) {
+    if (!scripts.length) {
+      out[src] = 0.6
+      continue
+    }
+    const supporting = scripts.filter(m => !m.sources || m.sources[src]?.actions?.includes('musicUrl'))
+    if (!supporting.length) {
+      out[src] = 0.1
+      continue
+    }
+    let best = 0.15
+    let goodCount = 0
+    for (const m of supporting) {
+      const key = `${m.id}_${src}`
+      const st = stats[key]
+      const cell = speed[m.id]?.[src]
+      let score = 0.6
+      if (st && (st.ok + st.fail) > 0) {
+        const rate = (st.ok + 1) / (st.ok + st.fail + 2)
+        const badRate = st.bad / Math.max(1, st.ok)
+        const badFactor = Math.max(0.25, 1 - 0.65 * Math.min(1, badRate))
+        const speedFactor = st.ms > 0 ? Math.min(1, 3200 / Math.max(800, st.ms)) : 0.85
+        score = rate * badFactor * (0.65 + 0.35 * speedFactor)
+        if (cell) {
+          if (!cell.ok) score *= 0.45
+          else if (cell.kbps > 0 && cell.kbps < 150) score *= 0.72
+          else if (cell.kbps >= 300) score = Math.min(1, score * 1.08)
+        }
+      } else if (cell) {
+        score = cell.ok ? (cell.kbps >= 150 ? 0.88 : 0.62) : 0.18
+      }
+      const f = failStat.get(key)
+      if (f && f.n >= 2 && now - f.t < 10 * MIN) score *= 0.38
+      if (score >= 0.6) goodCount++
+      if (score > best) best = score
+    }
+    out[src] = Number(Math.min(1, best + (goodCount >= 2 ? 0.05 : 0)).toFixed(3))
+  }
+  return out
+}
 
 // 音源返回的音频与歌曲信息对不上（时长差很多）的记录：`${scriptId}|${songId}` -> 时间
 const badUrls = () => load<Record<string, number>>('badUrls', {})

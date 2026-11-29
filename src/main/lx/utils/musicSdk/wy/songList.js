@@ -71,67 +71,72 @@ export default {
     const { id, cookie } = await this.getListId(rawId)
     if (cookie) this.cookie = cookie
 
-    const requestObj_listDetail = httpFetch('https://music.163.com/api/linux/forward', {
+    const requestObj_listDetail = httpFetch('https://music.163.com/weapi/v3/playlist/detail', {
       method: 'post',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Origin: 'https://music.163.com',
+        Referer: 'https://music.163.com/',
         Cookie: this.cookie,
       },
-      form: linuxapi({
-        method: 'POST',
-        url: 'https://music.163.com/api/v3/playlist/detail',
-        params: {
-          id,
-          n: this.limit_song,
-          s: 8,
-        },
+      form: weapi({
+        id,
+        n: this.limit_song,
+        s: 8,
       }),
     })
     const { statusCode, body } = await requestObj_listDetail.promise
-    if (statusCode !== 200 || body.code !== this.successCode) return this.getListDetail(id, page, ++tryNum)
+    if (statusCode !== 200 || !body || body.code !== this.successCode || !body.playlist) return this.getListDetail(id, page, ++tryNum)
     let limit = 1000
     let rangeStart = (page - 1) * limit
-    // console.log(body)
+    const trackIds = body.playlist.trackIds ?? []
+    const tracks = body.playlist.tracks ?? []
+    const privileges = body.privileges ?? []
     let list
-    if (body.playlist.trackIds.length == body.privileges.length) {
+    if (page === 1 && tracks.length && tracks.length === trackIds.length && privileges.length === trackIds.length) {
       list = this.filterListDetail(body)
     } else {
-      try {
-        list = (await musicDetailApi.getList(body.playlist.trackIds.slice(rangeStart, limit * page).map(trackId => trackId.id))).list
-      } catch (err) {
-        console.log(err)
-        if (err.message == 'try max num') {
-          throw err
-        } else {
-          return this.getListDetail(id, page, ++tryNum)
+      const sliceIds = trackIds.slice(rangeStart, rangeStart + limit).map(trackId => trackId.id).filter(Boolean)
+      if (!sliceIds.length) {
+        list = []
+      } else {
+        try {
+          list = (await musicDetailApi.getList(sliceIds)).list
+        } catch (err) {
+          console.log(err)
+          if (err.message == 'try max num') {
+            throw err
+          } else {
+            return this.getListDetail(id, page, ++tryNum)
+          }
         }
       }
     }
-    // console.log(list)
     return {
       list,
       page,
       limit,
-      total: body.playlist.trackIds.length,
+      total: trackIds.length,
       source: 'wy',
       info: {
         play_count: formatPlayCount(body.playlist.playCount),
         name: body.playlist.name,
         img: body.playlist.coverImgUrl,
         desc: body.playlist.description,
-        author: body.playlist.creator.nickname,
+        author: body.playlist.creator?.nickname ?? '',
+        tags: Array.isArray(body.playlist.tags) ? body.playlist.tags : [],
       },
     }
   },
   filterListDetail({ playlist: { tracks }, privileges }) {
     // console.log(tracks, privileges)
     const list = []
-    tracks.forEach((item, index) => {
+    ;(tracks ?? []).forEach((item, index) => {
       const types = []
       const _types = {}
       let size
-      let privilege = privileges[index]
-      if (privilege.id !== item.id) privilege = privileges.find(p => p.id === item.id)
+      let privilege = privileges?.[index]
+      if (!privilege || privilege.id !== item.id) privilege = privileges?.find(p => p.id === item.id)
       if (!privilege) return
 
       if (privilege.maxBrLevel == 'hires') {

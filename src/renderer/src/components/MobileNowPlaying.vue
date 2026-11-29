@@ -3,10 +3,10 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { formatTime, qualityName, QUALITYS, sourceName, thumb } from '../api'
 import { isLoved, toggleLove } from '../lists'
-import { getTime, modeNames, next, player, playModes, prev, seek, setMode, setQuality, startRadio, toggle, toggleDesktopLyric } from '../player'
-import { settings } from '../settings'
+import { dislikeCurrent, getTime, modeNames, next, player, playModes, prev, seek, setMode, setQuality, startRadio, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
+import { REC_MODES, settings, type RecMode } from '../settings'
 import { sleepLeft, sleepState } from '../sleep'
-import { dislike, download } from '../songMenu'
+import { download } from '../songMenu'
 import { sync } from '../sync'
 import { go, openMenu, openSheet, pickListFor } from '../ui'
 import Cover from './Cover.vue'
@@ -105,11 +105,32 @@ const bgStyle = computed(() => {
 })
 
 const MODE_SHORT: Record<string, string> = { order: '顺序', loop: '循环', shuffle: '随机', single: '单曲' }
-const openMode = (e: MouseEvent) => openMenu(e, playModes.map(m => ({
-  label: modeNames[m] + (m == 'order' && settings.autoContinue ? '（播完续播相似歌曲）' : ''),
-  icon: settings.playMode == m ? 'check' : m,
-  action: () => setMode(m),
+const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
+const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
+const activeModeMeta = computed(() => REC_MODES.find(m => m.id == activeRadioMode.value) ?? REC_MODES[1])
+const canDislike = computed(() => {
+  const s = player.song
+  if (!s || s._comfort || s._revisit) return false
+  if (player.radio && player.radioMode === 'comfort') return false
+  if (s._reason && COMFORT_REASONS.has(s._reason)) return false
+  return (player.radio && player.radioMode !== 'comfort') || !!s._rec || !!s._reason || player.source?.type == 'daily'
+})
+
+const openRadioModeMenu = (e: MouseEvent) => openMenu(e, REC_MODES.map(m => ({
+  label: `${m.label} · ${m.desc}`,
+  icon: activeRadioMode.value == m.id ? 'check' : (m.id == 'comfort' ? 'heart' : m.id == 'explore' ? 'discover' : 'sparkle'),
+  action: () => { if (activeRadioMode.value != m.id) void switchRadioMode(m.id) },
 })))
+
+const openMode = (e: MouseEvent) => {
+  const autoMode = settings.autoContinueMode ?? (settings.autoContinue ? 'recommend' : 'off')
+  const autoSuffix = autoMode == 'off' ? '' : `（播完${REC_MODES.find(x => x.id == autoMode)?.short ?? '推荐'}续播）`
+  openMenu(e, playModes.map(m => ({
+    label: modeNames[m] + (m == 'order' ? autoSuffix : ''),
+    icon: settings.playMode == m ? 'check' : m,
+    action: () => setMode(m),
+  })))
+}
 
 const locate = () => {
   const route = player.source?.route
@@ -125,13 +146,18 @@ const searchSinger = () => {
 const more = (e: MouseEvent) => {
   const song = player.song
   if (!song) return
+  const mainSinger = song.singer.split(/、|&|\/|,/)[0]?.trim()
+  const showDislike = !song._comfort && !song._revisit && !(player.radio && player.radioMode === 'comfort') && (canDislike.value || player.radio || !!song._rec || !!song._reason || player.source?.type == 'daily')
   openMenu(e, [
     { label: '添加到歌单', icon: 'plus', action: () => pickListFor([song]) },
     { label: '下载', icon: 'download', action: () => void download([song]) },
     { label: '相似歌曲电台', icon: 'radio', action: () => void startRadio(song) },
     { label: '回到所在列表', icon: 'locate', action: locate },
     { label: `搜索歌手：${song.singer}`, icon: 'search', action: searchSinger },
-    ...(song._rec || song._reason || player.radio || player.source?.type == 'daily' ? [{ label: '不喜欢这首推荐', icon: 'ban', action: () => void dislike(song) }] : []),
+    ...(showDislike ? [
+      { label: '不喜欢这首歌', icon: 'ban', action: () => void dislikeCurrent(false) },
+      { label: mainSinger ? `不再推荐「${mainSinger}」` : '不再推荐这位歌手', icon: 'ban', action: () => void dislikeCurrent(true) },
+    ] : []),
     { divider: true },
     ...QUALITYS.slice().reverse().map(q => ({ label: `音质：${q.name}  ${q.desc}`, icon: settings.quality == q.id ? 'check' : undefined, action: () => setQuality(q.id) })),
   ])
@@ -149,7 +175,14 @@ const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id !=
 
       <header @touchstart.passive="onTouchStart($event, true)" @touchmove.passive="onTouchMove" @touchend="onTouchEnd" @touchcancel="onTouchCancel">
         <button class="icon-btn" @click="player.showNowPlaying = false"><Icon name="down" :size="26" /></button>
-        <button class="from ellipsis" @click="locate">{{ player.source ? (player.radio ? '电台 · ' : '来自 · ') + player.source.name : '正在播放' }}</button>
+        <div class="head-mid">
+          <button v-if="player.radio" class="radio-pill" @click="openRadioModeMenu">
+            <Icon name="radio" :size="14" />
+            <span>随心听 · {{ activeModeMeta.short }}</span>
+            <Icon name="down" :size="13" />
+          </button>
+          <button v-else class="from ellipsis" @click="locate">{{ player.source ? '来自 · ' + player.source.name : '正在播放' }}</button>
+        </div>
         <button class="icon-btn" @click="more"><Icon name="more" :size="22" /></button>
       </header>
 
@@ -178,8 +211,12 @@ const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id !=
         <div class="t">
           <div class="name ellipsis">{{ player.song.name }}</div>
           <button class="singer ellipsis" @click="searchSinger">{{ player.song.singer }}</button>
+          <div v-if="player.song._reason" class="reason ellipsis">{{ player.song._reason }}</div>
         </div>
-        <button class="icon-btn love" :class="{ on: isLoved(player.song) }" @click="toggleLove(player.song)"><Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="26" /></button>
+        <div class="info-acts">
+          <button v-if="canDislike" class="icon-btn dislike" title="不喜欢这首" aria-label="不喜欢这首" @click="dislikeCurrent(false)"><Icon name="ban" :size="23" /></button>
+          <button class="icon-btn love" :class="{ on: isLoved(player.song) }" aria-label="喜欢" @click="toggleLove(player.song)"><Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="26" /></button>
+        </div>
       </div>
 
       <div class="progress">
@@ -237,7 +274,14 @@ const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id !=
 header, .stage, .info, .progress, .controls, .tools { position: relative; }
 header { height: 52px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px; }
 header .icon-btn { width: 44px; height: 44px; color: var(--text); }
-.from { flex: 1; min-width: 0; text-align: center; font-size: 13px; color: var(--text2); }
+.head-mid { flex: 1; min-width: 0; display: flex; justify-content: center; }
+.from { max-width: 100%; text-align: center; font-size: 13px; color: var(--text2); }
+.radio-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 12px; border-radius: 15px;
+  font-size: 12.5px; font-weight: 700; color: #fff; white-space: nowrap;
+  background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.28);
+}
+.radio-pill:active { background: rgba(255, 255, 255, 0.26); }
 .stage { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .cover-view { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 0 28px; }
 .big { width: min(78vw, 46vh) !important; height: min(78vw, 46vh) !important; box-shadow: 0 26px 70px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.14); transform: scale(0.94); transition: transform .5s ease; }
@@ -256,6 +300,10 @@ header .icon-btn { width: 44px; height: 44px; color: var(--text); }
 .info .t { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
 .name { font-size: 22px; font-weight: 700; max-width: 100%; text-shadow: 0 2px 14px rgba(0, 0, 0, 0.25); }
 .singer { font-size: 15px; color: var(--text2); max-width: 100%; margin-top: 2px; text-align: left; }
+.reason { font-size: 11.5px; color: rgba(255, 255, 255, 0.72); max-width: 100%; margin-top: 3px; padding: 1px 8px; border-radius: 9px; background: rgba(255, 255, 255, 0.12); }
+.info-acts { display: flex; align-items: center; gap: 2px; flex: none; }
+.dislike { width: 44px; height: 44px; color: var(--text2); }
+.dislike:active { color: #ff7a88; }
 .love { width: 46px; height: 46px; color: var(--text); }
 .love.on { color: #ff5d7a; }
 .progress { padding: 14px 26px 0; flex: none; }

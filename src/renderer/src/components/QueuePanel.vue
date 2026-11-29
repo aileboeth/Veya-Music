@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 播放队列抽屉：打开时自动滚动到正在播放的歌曲
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { clearQueue, player, playQueueIndex, removeFromQueue } from '../player'
+import { clearQueue, player, playQueueIndex, removeFromQueue, switchRadioMode } from '../player'
+import { REC_MODES, settings, type RecMode } from '../settings'
 import { openSongMenu } from '../songMenu'
 import { go, pickListFor } from '../ui'
 import Icon from './Icon.vue'
@@ -58,6 +59,19 @@ const gotoSource = () => {
   player.showNowPlaying = false
   go(route.name, { ...route.params, _locate: Date.now() })
 }
+
+const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
+const activeModeMeta = computed(() => REC_MODES.find(m => m.id == activeRadioMode.value) ?? REC_MODES[1])
+const extendingText = computed(() => {
+  if (activeRadioMode.value == 'comfort') return '正在从曲库补充爱歌…'
+  if (activeRadioMode.value == 'explore') return '正在探索更多新风格…'
+  return '正在补充推荐歌曲…'
+})
+const tailHint = computed(() => {
+  if (activeRadioMode.value == 'comfort') return '舒适模式：快播完时自动从喜欢和歌单补充'
+  if (activeRadioMode.value == 'explore') return '探索模式：快播完时自动探索更多新风格'
+  return '推荐模式：快播完时自动补充贴合口味的新歌'
+})
 </script>
 
 <template>
@@ -70,7 +84,7 @@ const gotoSource = () => {
         <div>
           <div class="title">播放队列 <small>{{ player.queue.length }} 首</small></div>
           <button v-if="player.source" class="from ellipsis" :disabled="!player.source.route" @click="gotoSource">
-            {{ player.radio ? '电台' : '来自' }}：{{ player.source.name }}
+            {{ player.radio ? '随心听' : '来自' }}：{{ player.source.name }}
           </button>
         </div>
         <span class="spacer" />
@@ -78,12 +92,26 @@ const gotoSource = () => {
         <button class="icon-btn" title="全部添加到歌单" :disabled="!player.queue.length" @click="pickListFor(player.queue)"><Icon name="plus" /></button>
         <button class="icon-btn" title="清空队列" :disabled="!player.queue.length" @click="clearQueue"><Icon name="trash" /></button>
       </header>
+      <div v-if="player.radio" class="radio-bar">
+        <div class="rb-head">
+          <span class="rb-label"><Icon name="radio" :size="14" />{{ activeModeMeta.label }}</span>
+          <div class="rb-pills">
+            <button
+              v-for="m in REC_MODES" :key="m.id"
+              :class="{ on: activeRadioMode == m.id }"
+              :title="m.desc"
+              @click="activeRadioMode != m.id && switchRadioMode(m.id)"
+            >{{ m.short }}</button>
+          </div>
+        </div>
+        <div class="rb-desc ellipsis">{{ activeModeMeta.desc }}</div>
+      </div>
       <div ref="scroller" class="scroll" @scroll.passive="scrollTop = scroller!.scrollTop">
         <div :style="{ height: player.queue.length * ROW_H + 'px', position: 'relative' }">
           <div class="rows" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
             <div
               v-for="row in visible" :key="`${row.song.id}-${row.index}`" class="q-row" :class="{ current: row.index == player.index }"
-              @contextmenu="openSongMenu($event, row.song, { recommend: !!row.song._rec, play: () => playQueueIndex(row.index) })"
+              @contextmenu="openSongMenu($event, row.song, { recommend: !!row.song._rec && !row.song._comfort && !row.song._revisit, play: () => playQueueIndex(row.index) })"
             >
               <span class="idx">
                 <span v-if="row.index == player.index" class="dot" />
@@ -101,7 +129,7 @@ const gotoSource = () => {
         <div v-if="!player.queue.length" class="empty">队列是空的<br>去发现页找点想听的吧</div>
         <div v-else-if="player.radio || player.extending" class="tail dim">
           <span v-if="player.extending" class="spinner" style="width:14px;height:14px" />
-          {{ player.extending ? '正在寻找相似歌曲…' : '电台模式：快播完时会自动补充相似歌曲' }}
+          {{ player.extending ? extendingText : tailHint }}
         </div>
       </div>
     </aside>
@@ -120,6 +148,14 @@ header { display: flex; align-items: center; gap: 4px; padding: 16px 12px 10px 1
 .from { display: block; max-width: 190px; font-size: 12px; color: var(--text3); margin-top: 2px; text-align: left; }
 .from:not(:disabled):hover { color: var(--accent); }
 .from:disabled { cursor: default; }
+.radio-bar { margin: 0 12px 8px; padding: 9px 11px; border-radius: 12px; background: var(--hover); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 5px; flex: none; min-width: 0; }
+.rb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.rb-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 700; color: var(--accent); white-space: nowrap; }
+.rb-pills { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--card); border: 1px solid var(--border); flex: none; }
+.rb-pills button { height: 24px; padding: 0 9px; border-radius: 7px; font-size: 12px; font-weight: 600; color: var(--text2); transition: background .15s, color .15s; white-space: nowrap; }
+.rb-pills button:hover { color: var(--text); }
+.rb-pills button.on { background: var(--accent); color: #fff; }
+.rb-desc { font-size: 11.5px; color: var(--text3); }
 .scroll { flex: 1; overflow-y: auto; padding: 0 8px 10px; }
 .rows { position: absolute; left: 0; right: 0; top: 0; }
 .q-row { height: 50px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 4px; border-radius: 10px; }
@@ -150,5 +186,7 @@ header { display: flex; align-items: center; gap: 4px; padding: 16px 12px 10px 1
 :root.mobile .q-row:hover { background: none; }
 :root.mobile .q-row.current { background: var(--active); }
 :root.mobile .name { font-size: 15px; }
+:root.mobile .radio-bar { margin: 0 14px 8px; padding: 10px 12px; }
+:root.mobile .rb-pills button { height: 28px; padding: 0 11px; font-size: 12.5px; }
 :root.mobile .slide-enter-from, :root.mobile .slide-leave-to { transform: translateY(100%); opacity: 1; }
 </style>

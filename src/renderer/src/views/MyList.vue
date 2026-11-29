@@ -5,7 +5,7 @@ import Cover from '../components/Cover.vue'
 import Icon from '../components/Icon.vue'
 import Page from '../components/Page.vue'
 import SongList from '../components/SongList.vue'
-import { countRemoved, getList, removeList, removeSongs } from '../lists'
+import { countRemoved, getList, removeList, removeSongs, toggleExcludeComfort } from '../lists'
 import { enqueue, playList } from '../player'
 import { settings } from '../settings'
 import { download } from '../songMenu'
@@ -99,6 +99,14 @@ const more = (e: MouseEvent) => {
       const name = await promptDialog('重命名歌单', l.name)
       if (name) l.name = name.slice(0, 60)
     } },
+    ...(l.id != 'love' ? [{
+      label: l.excludeComfort ? '加入舒适模式' : '不加入舒适模式',
+      icon: l.excludeComfort ? 'heart' : 'ban',
+      action: () => {
+        const excluded = toggleExcludeComfort(l.id)
+        toast(excluded ? '已从舒适模式排除' : '已加入舒适模式', 'success')
+      },
+    }] : []),
     ...(l.removed?.length && l.sourceListId ? [{ label: `找回删掉的歌（${l.removed.length} 首）…`, icon: 'refresh', action: () => void sync(true) }] : []),
     { label: '清空歌单', icon: 'trash', danger: true, disabled: !allSongs.value.length, action: async() => {
       const total = l.songs.length
@@ -123,7 +131,10 @@ const more = (e: MouseEvent) => {
       <Cover v-else-if="cover" class="hero-cover" :src="cover" :text="list.name" :size="150" :radius="20" :px="500" />
       <div v-else class="hero-icon"><Icon name="music" :size="60" /></div>
       <div class="hero-info">
-        <div class="hero-tag">我的歌单<template v-if="list.source"> · 收藏自{{ sourceName(list.source) }}</template></div>
+        <div class="hero-tag">
+          <span>我的歌单<template v-if="list.source"> · 收藏自{{ sourceName(list.source) }}</template></span>
+          <span v-if="list.id != 'love' && list.excludeComfort" class="comfort-pill" title="此歌单不会出现在舒适模式随心听中">不进舒适模式</span>
+        </div>
         <h1>{{ list.name }}</h1>
         <div class="hero-btns">
           <button class="btn primary" :disabled="!songs.length" @click="play()"><Icon name="play" :size="16" />播放全部</button>
@@ -159,6 +170,8 @@ const more = (e: MouseEvent) => {
 </template>
 
 <style scoped>
+.hero-tag { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.comfort-pill { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 10px; font-size: 11px; font-weight: 600; color: var(--text2); background: var(--hover); border: 1px solid var(--border); }
 .tabs.small { padding: 3px; border-radius: 10px; }
 .tabs.small button { height: 26px; padding: 0 11px; font-size: 12.5px; }
 .heard-n { font-size: 12px; }

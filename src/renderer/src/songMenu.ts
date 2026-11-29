@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { api, on, type Song } from './api'
 import { isLoved, removeSongs, toggleLove } from './lists'
-import { addNext, enqueue, player, playSong, removeFromQueue, startRadio } from './player'
+import { addNext, enqueue, onDislike, player, playSong, removeFromQueue, startRadio } from './player'
 import { settings } from './settings'
 import { go, openMenu, pickListFor, toast, type MenuItem } from './ui'
 import { pushSong } from './remote'
@@ -16,8 +16,9 @@ export const download = async(songs: Song[]) => {
 
 /** 每次标记「不喜欢」后加一，推荐类页面据此刷新列表 */
 export const dislikeVersion = ref(0)
-// 从别的设备同步来了新的每日推荐 / 不喜欢：推荐页重新读取
+// 从别的设备同步来了新的每日推荐 / 不喜欢，或在播放栏/播放页点了不喜欢：推荐页重新读取
 on('data:changed', (key: string) => { if (key == 'daily' || key == 'dislikes') dislikeVersion.value++ })
+onDislike(() => { dislikeVersion.value++ })
 
 export const dislike = async(song: Song, singer = false) => {
   await api('rec.dislike', song, singer)

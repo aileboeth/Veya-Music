@@ -51,10 +51,10 @@ const saveAs = () => {
     <div class="list-hero">
       <div class="hero-icon date"><b>{{ today.getDate() }}</b><span>{{ today.getMonth() + 1 }} 月</span></div>
       <div class="hero-info">
-        <div class="hero-tag">为你推荐 · 每天凌晨 4 点更新</div>
+        <div class="hero-tag">{{ cold ? '为你推荐 · 每天凌晨 4 点更新' : '80% 口味新歌 + 20% 曲库重温 · 每天凌晨 4 点更新' }}</div>
         <h1>每日推荐</h1>
         <div class="hero-desc">
-          {{ cold ? '听歌记录还不够多，先为你准备了一些近期热门。多听、多点 ♡，推荐会越来越准。' : '根据你常听、收藏的歌曲计算出的相似好歌；遇到不喜欢的歌，点这一行右侧的 ⊘（或播放栏上的同一个按钮），以后就不再推荐，相似的歌也会少推。' }}
+          {{ cold ? '听歌和收藏记录还不够多，先为你准备了一些精选热门。多听、多点 ♡ 或收藏歌单，推荐会越来越懂你。' : '结合你的喜欢、收藏歌单和听歌习惯多路召回：约 80% 贴合口味的新歌 + 20% 久未重温的曲库爱歌。遇到不喜欢的歌，点右侧 ⊘ 即可屏蔽。' }}
         </div>
         <div class="hero-btns">
           <button class="btn primary" :disabled="!songs.length" @click="playList(songs, 0, queueSource)"><Icon name="play" :size="16" />播放全部</button>

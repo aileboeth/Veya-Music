@@ -1,7 +1,7 @@
 // 播放器核心：播放队列、播放模式、歌词、听歌记录、相似歌曲续播
 import { markRaw, reactive, watch } from 'vue'
 import { api, formatTime, on, qualityName, type Song } from './api'
-import { settings } from './settings'
+import { REC_MODES, settings, type RecMode } from './settings'
 import { toast } from './ui'
 import { buildLyric, type LyricLine } from './lyricFx'
 import { isAndroid } from './platform'
@@ -10,6 +10,35 @@ import { isLoved, toggleLove } from './lists'
 
 export interface QueueSource { type: string, name: string, route?: { name: string, params: Record<string, any> } }
 export type { LyricLine }
+
+interface RecStreamResult {
+  mode: RecMode
+  songs: Song[]
+  buckets?: string[]
+  poolSize?: number
+  emptyReason?: string
+}
+
+const isRecMode = (v: any): v is RecMode => v == 'comfort' || v == 'recommend' || v == 'explore'
+const labelFor = (mode: RecMode) => REC_MODES.find(m => m.id == mode)?.label ?? '推荐模式'
+const radioSourceFor = (mode: RecMode): QueueSource => ({
+  type: 'radio',
+  name: labelFor(mode),
+  route: { name: 'discover', params: {} },
+})
+const singersOf = (singer: string | undefined) =>
+  String(singer ?? '').split(/、|&|;|；|\/|,|，|\|/).map(s => s.trim().toLowerCase()).filter(Boolean)
+const mainSingerOf = (song: Song) =>
+  String(song.singer ?? '').split(/、|&|;|；|\/|,|，|\|/)[0]?.trim() ?? ''
+const normSongKey = (song: Song) =>
+  `${String(song.name ?? '').replace(/[（(【\[].*?[）)】\]]/g, '').replace(/\s+/g, '').toLowerCase()}|${mainSingerOf(song).toLowerCase()}`
+const resolveSource = (from?: string | QueueSource): QueueSource => {
+  if (!from) return { type: 'normal', name: '单曲播放' }
+  if (typeof from == 'string') {
+    return { type: from, name: from == 'search' ? '搜索' : from == 'remote' ? '设备推送' : '单曲播放' }
+  }
+  return from
+}
 
 export const player = reactive({
   queue: [] as Song[],
@@ -22,6 +51,7 @@ export const player = reactive({
   duration: 0,
   source: null as QueueSource | null,
   radio: false,
+  radioMode: null as RecMode | null,
   extending: false,
   lyric: [] as LyricLine[],
   lyricIndex: -1,
@@ -78,12 +108,21 @@ let lyricToken = 0
 let queueVer = 0
 let extendPromise: Promise<boolean> | null = null
 let extendVer = 0
-let personalRadioReq = 0
+let radioReq = 0
+let switchPending = 0
+let stableBeforeSwitch: { radio: boolean, radioMode: RecMode | null, source: QueueSource | null, recMode: RecMode } | null = null
+let radioAnchorSeed: Song | null = null
 let failCount = 0
 let errorRetries = 0
 let started = false
 let listened = 0
+let wallListened = 0
+let playingSince = 0
 let lastTick = 0
+/** 本次会话中真正听完（或点了喜欢）的歌曲，绝不混入跳过的歌，用于推荐续播锚定口味 */
+const completedInSession: Song[] = []
+/** 本次会话已播过 / 已标记不喜欢的歌曲 id，用于续播与切模式防重复 */
+const sessionSeenIds: string[] = []
 // 时长校验：音源给的音频和歌曲信息的时长差太多（给错歌 / 只有试听片段）时，自动换下一个音源
 let mismatchScripts: string[] = []
 let mismatchFallback: any = null
@@ -91,8 +130,66 @@ let wantPlay = true
 const shuffleHistory: number[] = []
 const stopListeners = new Set<() => void>()
 export const onStop = (fn: () => void) => { stopListeners.add(fn) }
+const dislikeListeners = new Set<() => void>()
+export const onDislike = (fn: () => void) => { dislikeListeners.add(fn) }
+
+const pushCompleted = (song: Song | null | undefined) => {
+  if (!song?.id) return
+  const idx = completedInSession.findIndex(s => s.id == song.id)
+  if (idx > -1) completedInSession.splice(idx, 1)
+  completedInSession.push(markRaw(song))
+  if (completedInSession.length > 12) completedInSession.shift()
+}
+
+const recordSessionSeen = (song: Song | null | undefined) => {
+  if (!song?.id) return
+  const idx = sessionSeenIds.indexOf(song.id)
+  if (idx > -1) sessionSeenIds.splice(idx, 1)
+  sessionSeenIds.push(song.id)
+  if (sessionSeenIds.length > 200) sessionSeenIds.shift()
+}
+
+const sessionExcludes = (includeTail = true): string[] => {
+  const set = new Set<string>(sessionSeenIds)
+  const limit = includeTail ? player.queue.length : Math.max(0, player.index + 1)
+  for (let i = 0; i < limit; i++) {
+    const id = player.queue[i]?.id
+    if (id) set.add(id)
+  }
+  if (player.song?.id) set.add(player.song.id)
+  return [...set]
+}
+
+const goodSeedsForMode = (mode: RecMode): Song[] | undefined => {
+  if (mode != 'recommend') return undefined
+  const seeds = completedInSession.slice(-5)
+  if (radioAnchorSeed && !seeds.some(s => s.id == radioAnchorSeed!.id)) {
+    seeds.unshift(radioAnchorSeed)
+  }
+  return seeds.length ? seeds : undefined
+}
+
+const flushWallListened = () => {
+  if (playingSince > 0) {
+    const dt = (Date.now() - playingSince) / 1000
+    if (dt > 0 && dt < 1800) wallListened += dt
+    playingSince = 0
+  }
+}
+
+const getEffectiveListened = () => {
+  let wall = wallListened
+  if (playingSince > 0) {
+    const dt = (Date.now() - playingSince) / 1000
+    if (dt > 0 && dt < 1800) wall += dt
+  }
+  const raw = Math.max(listened, wall)
+  const cap = player.duration > 0 ? player.duration + 2 : Infinity
+  return Math.min(raw, cap)
+}
 
 const clearAudioSrc = () => {
+  flushWallListened()
   audio.pause()
   audio.removeAttribute('src')
   ;(audio as any).load?.()
@@ -175,9 +272,16 @@ const sendLinesToNative = () => {
 const settleStats = (manualSkip: boolean, ended = false) => {
   const song = player.song
   if (!song || !started) return
+  flushWallListened()
   const dur = player.duration || parseInterval(song.interval) || 240
-  if (ended || listened >= dur * 0.8) void api('stats.record', song, 'done', player.source?.type)
-  else if (manualSkip && listened < Math.min(30, dur * 0.3)) void api('stats.record', song, 'skip', player.source?.type)
+  const eff = getEffectiveListened()
+  const from = player.source?.type
+  if (ended || eff >= dur * 0.8) {
+    void api('stats.record', song, { type: 'done', from })
+    pushCompleted(song)
+  } else if (manualSkip && eff < Math.min(45, dur * 0.5)) {
+    void api('stats.record', song, { type: 'skip', from, partial: eff >= 15 })
+  }
   started = false
 }
 
@@ -198,6 +302,8 @@ const loadSong = async(song: Song, autoplay = true, startAt = 0, refresh = false
   if (!refresh) {
     started = false
     listened = 0
+    wallListened = 0
+    playingSince = 0
     errorRetries = 0
   }
   clearAudioSrc()
@@ -287,18 +393,24 @@ audio.addEventListener('playing', () => {
   player.loading = false
   failCount = 0
   lastTick = audio.currentTime
+  if (playingSince == 0) playingSince = Date.now()
   if (!started && player.song) {
     started = true
-    void api('stats.record', player.song, 'play', player.source?.type)
+    recordSessionSeen(player.song)
+    void api('stats.record', player.song, { type: 'play', from: player.source?.type })
     if (nativeAudio) void prefetchNext(true)
   }
   syncState()
 })
 audio.addEventListener('pause', () => {
+  flushWallListened()
   player.playing = false
   syncState()
 })
-audio.addEventListener('waiting', () => { if (player.playing) player.loading = true })
+audio.addEventListener('waiting', () => {
+  flushWallListened()
+  if (player.playing) player.loading = true
+})
 audio.addEventListener('canplay', () => { if (audio.src) player.loading = false })
 audio.addEventListener('loadedmetadata', () => {
   const info: any = player.info
@@ -352,7 +464,7 @@ let activePrefetchKey = ''
 const predictNextIndex = () => {
   const len = player.queue.length
   if (!len || settings.playMode == 'single') return -1
-  if (settings.playMode == 'shuffle') {
+  if (settings.playMode == 'shuffle' && !player.radio) {
     if (len < 2) return -1
     let idx = player.index
     while (idx == player.index) idx = Math.floor(Math.random() * len)
@@ -363,7 +475,8 @@ const predictNextIndex = () => {
 }
 const prefetchNext = async(force = false) => {
   if (!nativeAudio) return
-  const key = `${settings.playMode}|${settings.quality}|${player.queue.length}|${player.index}|${player.song?.id ?? ''}`
+  const nextPreviewId = player.queue[player.index + 1]?.id ?? ''
+  const key = `${settings.playMode}|${player.radio ? (player.radioMode ?? 'r') : ''}|${settings.quality}|${player.queue.length}|${player.index}|${player.song?.id ?? ''}|${nextPreviewId}`
   if (!force && key == activePrefetchKey) return
   activePrefetchKey = key
   const tk = ++prefetchToken
@@ -394,10 +507,11 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
     return
   }
   lastPrefetched = null
-  const liveIdx = player.queue.findIndex(s => s.id == pf!.song.id)
-  const nextIdx = liveIdx > -1 ? liveIdx : (player.queue[pf.index]?.id == pf.song.id ? pf.index : -1)
+  const nextIdx = player.queue[pf.index]?.id == pf.song.id
+    ? pf.index
+    : player.queue.findIndex(s => s.id == pf!.song.id)
   settleStats(false, true)
-  if (settings.playMode == 'shuffle' && player.index > -1) shuffleHistory.push(player.index)
+  if (settings.playMode == 'shuffle' && !player.radio && player.index > -1) shuffleHistory.push(player.index)
   // 和 loadSong 一样更新状态，但不再请求链接、也不动播放器（原生层已经在放了）
   token++
   const ltk = ++lyricToken
@@ -405,6 +519,9 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
   mismatchScripts = []
   mismatchFallback = null
   listened = 0
+  wallListened = 0
+  playingSince = Date.now()
+  lastTick = 0
   errorRetries = 0
   player.index = nextIdx
   player.song = pf.song
@@ -426,12 +543,22 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
   updateMediaSession()
   // 原生播放器一直在放，不会再有 playing 事件：这里直接记一次播放，并预加载再下一首
   started = true
-  void api('stats.record', pf.song, 'play', player.source?.type)
+  recordSessionSeen(pf.song)
+  void api('stats.record', pf.song, { type: 'play', from: player.source?.type })
   syncState()
+  // 安卓后台电台 / 自动续播：快放完这一批时提前续播并重新预加载，防止后台停播
+  const nearRadioEnd = player.radio && nextIdx >= 0 && player.queue.length - 1 - nextIdx <= 3
+  const nearAutoContinueEnd = !player.radio && !player.suppressAutoContinue && settings.autoContinueMode != 'off' && settings.playMode == 'order' && nextIdx >= 0 && player.queue.length - 1 - nextIdx <= 1
+  if (nearRadioEnd || nearAutoContinueEnd) {
+    void extendQueue().then(ok => { if (ok && !prefetched) void prefetchNext(true) })
+  }
   void prefetchNext(true)
 })
-// 队列、播放模式变了：重新预加载
-watch(() => [settings.playMode, settings.quality, player.queue.length, player.index], () => { if (nativeAudio && started) void prefetchNext() })
+// 队列、播放模式、电台模式变了：重新预加载
+watch(
+  () => [settings.playMode, settings.quality, player.radio, player.radioMode, player.queue.length, player.index, player.queue[player.index + 1]?.id],
+  () => { if (nativeAudio && started) void prefetchNext() },
+)
 
 const playIndex = (index: number, autoplay = true, startAt = 0) => {
   const song = player.queue[index]
@@ -441,15 +568,19 @@ const playIndex = (index: number, autoplay = true, startAt = 0) => {
 }
 
 /** 播放一个列表（替换当前队列） */
-export const playList = (songs: Song[], index = 0, source: QueueSource | null = null, startAt = 0, autoplay = true) => {
+export const playList = (songs: Song[], index = 0, source: QueueSource | null = null, startAt = 0, autoplay = true, radioMode: RecMode | null = null) => {
   if (!songs.length) return
-  settleStats(false)
+  settleStats(source?.type != 'together')
+  radioReq++
+  stableBeforeSwitch = null
   queueVer++
   extendPromise = null
   player.extending = false
   player.queue = songs.map(s => markRaw(s))
   player.source = source
   player.radio = source?.type == 'radio'
+  player.radioMode = player.radio ? (radioMode ?? (isRecMode(settings.recMode) ? settings.recMode : 'recommend')) : null
+  if (!player.radio) radioAnchorSeed = null
   shuffleHistory.length = 0
   failCount = 0
   playIndex(Math.max(0, Math.min(index, songs.length - 1)), autoplay, startAt)
@@ -458,17 +589,38 @@ export const playList = (songs: Song[], index = 0, source: QueueSource | null = 
 /** 播放队列里的某一首 */
 export const playQueueIndex = (index: number) => {
   if (index == player.index && player.song) return void toggle()
-  settleStats(false)
-  if (settings.playMode == 'shuffle' && player.index > -1) shuffleHistory.push(player.index)
+  settleStats(true)
+  if (settings.playMode == 'shuffle' && !player.radio && player.index > -1) shuffleHistory.push(player.index)
   playIndex(index)
 }
 
+const leaveRadio = () => {
+  radioReq++
+  queueVer++
+  stableBeforeSwitch = null
+  extendPromise = null
+  player.extending = false
+  player.radio = false
+  player.radioMode = null
+  radioAnchorSeed = null
+}
+
 /** 立即播放单曲：插到当前歌曲后面并切过去 */
-export const playSong = (song: Song) => {
+export const playSong = (song: Song, from?: string | QueueSource) => {
+  const nextSource = resolveSource(from)
   const exist = player.queue.findIndex(s => s.id == song.id)
-  if (exist > -1) return playQueueIndex(exist)
-  settleStats(false)
+  if (exist > -1) {
+    if (exist == player.index && player.song) return void toggle()
+    settleStats(true)
+    if (settings.playMode == 'shuffle' && !player.radio && player.index > -1) shuffleHistory.push(player.index)
+    player.source = nextSource
+    if (nextSource.type != 'radio') leaveRadio()
+    return playIndex(exist)
+  }
+  settleStats(true)
   shuffleHistory.length = 0
+  player.source = nextSource
+  if (nextSource.type != 'radio') leaveRadio()
   player.queue.splice(player.index + 1, 0, markRaw(song))
   playIndex(player.index + 1)
 }
@@ -497,6 +649,7 @@ export const enqueue = (songs: Song[]) => {
 export const removeFromQueue = (index: number) => {
   if (index < 0 || index >= player.queue.length) return
   const isCurrent = index == player.index
+  if (isCurrent) settleStats(false)
   player.queue.splice(index, 1)
   shuffleHistory.length = 0
   if (index < player.index) player.index--
@@ -515,11 +668,19 @@ export const clearQueue = () => {
 const stop = () => {
   token++
   lyricToken++
+  radioReq++
+  stableBeforeSwitch = null
+  radioAnchorSeed = null
+  completedInSession.length = 0
   queueVer++
   extendPromise = null
   player.extending = false
   shuffleHistory.length = 0
   wantPlay = false
+  started = false
+  listened = 0
+  wallListened = 0
+  playingSince = 0
   stopAfterCurrent = null
   for (const fn of stopListeners) fn()
   if (nativeAudio) {
@@ -530,7 +691,7 @@ const stop = () => {
     nativeAudio.setNext(null)
   }
   clearAudioSrc()
-  Object.assign(player, { index: -1, song: null, cover: '', playing: false, loading: false, time: 0, duration: 0, lyric: [], lyricIndex: -1, lyricState: '', info: null, radio: false, source: null })
+  Object.assign(player, { index: -1, song: null, cover: '', playing: false, loading: false, time: 0, duration: 0, lyric: [], lyricIndex: -1, lyricState: '', info: null, radio: false, radioMode: null, source: null })
   if (isAndroid) void api('lyric.lines', []).catch(() => {})
   syncState()
   pushDesktopLyric()
@@ -590,21 +751,48 @@ export const seek = (time: number) => {
   pushDesktopLyric()
 }
 
-/** 用最近的几首歌作种子，追加相似歌曲 */
+/** 按当前随心听 / 自动续播模式追加下一批歌曲（绝不使用被跳过的歌曲作种子） */
 const extendQueue = async(): Promise<boolean> => {
   if (extendPromise && extendVer == queueVer) return extendPromise
   const qv = queueVer
   extendVer = qv
   player.extending = true
+  const mode: RecMode = player.radio
+    ? (player.radioMode || (isRecMode(settings.recMode) ? settings.recMode : 'recommend'))
+    : (settings.autoContinueMode != 'off' ? settings.autoContinueMode : 'recommend')
+  const seeds = goodSeedsForMode(mode)
+  const excludeIds = sessionExcludes(true)
   const p = (async() => {
     try {
-      const seeds = player.queue.slice(Math.max(0, player.index - 2), player.index + 1)
-      const songs = await api<Song[]>('rec.radio', seeds.length ? seeds : player.queue.slice(-3), player.queue.map(s => s.id), 15)
-      if (qv != queueVer || !songs.length) return false
+      const res = await api<RecStreamResult>('rec.stream', mode, {
+        seeds,
+        excludeIds,
+        count: 15,
+      })
+      if (qv != queueVer || !res?.songs?.length) return false
       const ids = new Set(player.queue.map(s => s.id))
-      const added = songs.filter(s => !ids.has(s.id)).map(s => markRaw(s))
+      let added = res.songs.filter(s => s?.id && !ids.has(s.id)).map(s => markRaw(s))
+      // 舒适模式曲库很小、全部歌曲都在已播队列里时：清理早期已播副本，再把新一轮接到队尾
+      if (!added.length && mode == 'comfort') {
+        const curId = player.song?.id
+        const fresh = res.songs.filter(s => s?.id && s.id != curId)
+        if (fresh.length) {
+          const freshIds = new Set(fresh.map(s => s.id))
+          let removedBefore = 0
+          for (let i = player.queue.length - 1; i >= 0; i--) {
+            if (i < player.index && freshIds.has(player.queue[i].id)) {
+              player.queue.splice(i, 1)
+              removedBefore++
+            }
+          }
+          if (removedBefore) player.index = Math.max(0, player.index - removedBefore)
+          const afterIds = new Set(player.queue.map(s => s.id))
+          added = fresh.filter(s => !afterIds.has(s.id)).map(s => markRaw(s))
+        }
+      }
       if (!added.length) return false
       player.queue.push(...added)
+      if (nativeAudio) void prefetchNext()
       return true
     } catch {
       return false
@@ -625,7 +813,8 @@ export const next = async(auto = false, afterFail = false) => {
   if (!auto) settleStats(true)
   if (auto && !afterFail && settings.playMode == 'single') return playIndex(player.index)
 
-  if (settings.playMode == 'shuffle' && len > 1) {
+  // 非电台且处于随机模式才随机跳；电台流本身已由引擎做好排序与歌手打散，按顺序前进并无限续播
+  if (settings.playMode == 'shuffle' && !player.radio && len > 1) {
     let idx = player.index
     while (idx == player.index) idx = Math.floor(Math.random() * len)
     if (player.index > -1) shuffleHistory.push(player.index)
@@ -635,7 +824,8 @@ export const next = async(auto = false, afterFail = false) => {
 
   let idx = player.index + 1
   if (idx >= len) {
-    const canExtend = !player.suppressAutoContinue && (player.radio || (settings.autoContinue && settings.playMode == 'order'))
+    const autoMode = settings.autoContinueMode
+    const canExtend = !player.suppressAutoContinue && (player.radio || (autoMode != 'off' && settings.playMode == 'order'))
     if (canExtend) {
       const tk = token
       const qv = queueVer
@@ -645,7 +835,7 @@ export const next = async(auto = false, afterFail = false) => {
       player.loading = false
       const nextIdx = player.index + 1
       if (ok && nextIdx < player.queue.length) {
-        if (!player.radio) toast('列表播放完了，已为你续播相似歌曲', 'success')
+        if (!player.radio && autoMode != 'off') toast(`列表播放完了，已为你按${labelFor(autoMode)}续播`, 'success')
         return playIndex(nextIdx)
       }
     }
@@ -666,48 +856,268 @@ export const prev = () => {
   const len = player.queue.length
   if (!len) return
   if (player.time > 6) return seek(0)
-  settleStats(false)
-  if (settings.playMode == 'shuffle' && shuffleHistory.length) return playIndex(shuffleHistory.pop()!)
+  settleStats(true)
+  if (settings.playMode == 'shuffle' && !player.radio && shuffleHistory.length) return playIndex(shuffleHistory.pop()!)
   playIndex((player.index - 1 + len) % len)
+}
+
+/** 随心听三模式（舒适 / 推荐 / 探索）：按模式生成并立即播放 */
+export async function startSmartRadio(mode?: RecMode): Promise<void> {
+  const target: RecMode = isRecMode(mode) ? mode : (isRecMode(settings.recMode) ? settings.recMode : 'recommend')
+  const req = ++radioReq
+  const tk = token
+  const qv = queueVer
+  const label = labelFor(target)
+  if (target != 'comfort') toast(`正在开启${label}…`)
+  try {
+    const res = await api<RecStreamResult>('rec.stream', target, { count: 20 })
+    if (req != radioReq || tk != token || qv != queueVer) return
+    if (!res?.songs?.length) {
+      toast(res?.emptyReason || '暂无可推荐的歌曲')
+      return
+    }
+    settings.recMode = target
+    playList(res.songs, 0, radioSourceFor(target), 0, true, target)
+    completedInSession.length = 0
+    radioAnchorSeed = null
+  } catch {
+    if (req == radioReq) {
+      toast('暂时没有拿到推荐，稍后再试', 'error')
+    }
+  }
+}
+
+/** 播放中实时切换随心听模式：当前歌曲不中断，立即替换后续队列，下一首起生效 */
+export async function switchRadioMode(mode: RecMode): Promise<void> {
+  if (!player.song || !player.queue.length) return startSmartRadio(mode)
+  if (switchPending == 0) {
+    stableBeforeSwitch = {
+      radio: player.radio,
+      radioMode: player.radioMode,
+      source: player.source,
+      recMode: isRecMode(settings.recMode) ? settings.recMode : 'recommend',
+    }
+  }
+  switchPending++
+  const req = ++radioReq
+  // 取消旧模式正在进行中的续播，避免旧模式歌曲在切换后拼进队尾
+  queueVer++
+  extendPromise = null
+  player.extending = false
+  const qv = queueVer
+
+  settings.recMode = mode
+  player.radio = true
+  player.radioMode = mode
+  player.source = radioSourceFor(mode)
+  radioAnchorSeed = null
+
+  const revert = () => {
+    if (!stableBeforeSwitch) return
+    player.radio = stableBeforeSwitch.radio
+    player.radioMode = stableBeforeSwitch.radioMode
+    player.source = stableBeforeSwitch.source
+    settings.recMode = stableBeforeSwitch.recMode
+    stableBeforeSwitch = null
+  }
+
+  try {
+    const res = await api<RecStreamResult>('rec.stream', mode, {
+      seeds: goodSeedsForMode(mode),
+      excludeIds: sessionExcludes(false),
+      count: 20,
+    })
+    if (req != radioReq || qv != queueVer) return
+    if (!res?.songs?.length) {
+      revert()
+      toast(res?.emptyReason || '暂无可推荐的歌曲')
+      return
+    }
+    const curId = player.song?.id
+    const headIds = new Set<string>()
+    for (let i = 0; i <= player.index && i < player.queue.length; i++) {
+      const id = player.queue[i]?.id
+      if (id) headIds.add(id)
+    }
+    if (curId) headIds.add(curId)
+
+    const seenNew = new Set<string>()
+    let filtered = res.songs.filter(s => {
+      if (!s?.id || headIds.has(s.id) || seenNew.has(s.id)) return false
+      seenNew.add(s.id)
+      return true
+    })
+
+    // 舒适模式曲库很小且全部已在当前队列前半段时：清理早期已播副本，让后续队列仍能顺畅接上
+    if (!filtered.length && mode == 'comfort') {
+      const seenFallback = new Set<string>()
+      const fresh = res.songs.filter(s => {
+        if (!s?.id || s.id == curId || seenFallback.has(s.id)) return false
+        seenFallback.add(s.id)
+        return true
+      })
+      if (fresh.length) {
+        const freshIds = new Set(fresh.map(s => s.id))
+        let removedBefore = 0
+        for (let i = player.index - 1; i >= 0; i--) {
+          if (freshIds.has(player.queue[i]?.id)) {
+            player.queue.splice(i, 1)
+            removedBefore++
+          }
+        }
+        if (removedBefore) player.index = Math.max(0, player.index - removedBefore)
+        filtered = fresh
+      }
+    }
+
+    if (!filtered.length) {
+      revert()
+      toast(res.emptyReason || '暂无可推荐的歌曲')
+      return
+    }
+
+    player.queue.splice(player.index + 1, Infinity, ...filtered.map(s => markRaw(s)))
+    shuffleHistory.length = 0
+    stableBeforeSwitch = null
+    if (isAndroid) void prefetchNext(true)
+    saveQueue()
+    toast(`已切到${labelFor(mode)}，下一首起生效`)
+  } catch {
+    if (req == radioReq && qv == queueVer) {
+      revert()
+      toast('暂时没有拿到推荐，稍后再试', 'error')
+    }
+  } finally {
+    switchPending = Math.max(0, switchPending - 1)
+    if (switchPending == 0) stableBeforeSwitch = null
+  }
 }
 
 /** 相似歌曲电台：从一首歌出发无限播放 */
 export const startRadio = async(seed: Song) => {
-  playList([seed], 0, { type: 'radio', name: `《${seed.name}》的相似电台` })
+  playList([seed], 0, { type: 'radio', name: `《${seed.name}》的相似电台` }, 0, true, 'recommend')
+  completedInSession.length = 0
+  radioAnchorSeed = markRaw(seed)
   toast('正在生成相似歌曲电台…')
-  await extendQueue()
-}
-
-/** 私人电台：从听歌记录里挑种子 */
-export const startPersonalRadio = async() => {
-  const req = ++personalRadioReq
-  const tk = token
+  const req = ++radioReq
   const qv = queueVer
   try {
-    const recent = await api<Song[]>('stats.recent')
-    if (req != personalRadioReq || tk != token || qv != queueVer) return
-    if (!recent.length) return toast('多听几首歌之后，私人电台才能了解你的口味')
-    const pool = recent.slice(0, 30).sort(() => Math.random() - 0.5).slice(0, 3)
-    toast('正在生成私人电台…')
-    const songs = await api<Song[]>('rec.radio', pool, [], 20)
-    if (req != personalRadioReq || tk != token || qv != queueVer) return
-    if (!songs.length) return toast('暂时没有拿到推荐，稍后再试', 'error')
-    playList(songs, 0, { type: 'radio', name: '私人电台' })
-  } catch {
-    if (req == personalRadioReq) toast('暂时没有拿到推荐，稍后再试', 'error')
+    const res = await api<RecStreamResult>('rec.stream', 'recommend', {
+      seeds: [seed],
+      excludeIds: [seed.id],
+      count: 20,
+    })
+    if (req != radioReq || qv != queueVer || !res?.songs?.length) return
+    const ids = new Set(player.queue.map(s => s.id))
+    const added = res.songs.filter(s => s?.id && !ids.has(s.id)).map(s => markRaw(s))
+    if (added.length) {
+      player.queue.push(...added)
+      if (nativeAudio) void prefetchNext(true)
+      saveQueue()
+    }
+  } catch {}
+}
+
+/** 私人电台（兼容旧入口）：按当前随心听模式启动 */
+export const startPersonalRadio = () => startSmartRadio(settings.recMode || 'recommend')
+
+/** 标记当前播放歌曲（或该歌手）为不喜欢：从后续队列移除并切到下一首 */
+export async function dislikeCurrent(wholeSinger = false): Promise<void> {
+  const song = player.song
+  if (!song) return
+  const singer = mainSingerOf(song)
+  const singerLower = singer.toLowerCase()
+  const songKey = normSongKey(song)
+  const mode = player.radio ? (player.radioMode || undefined) : undefined
+
+  flushWallListened()
+  started = false
+  recordSessionSeen(song)
+  for (let i = completedInSession.length - 1; i >= 0; i--) {
+    const c = completedInSession[i]
+    if (c.id == song.id || normSongKey(c) == songKey || (wholeSinger && singerLower && singersOf(c.singer).includes(singerLower))) {
+      completedInSession.splice(i, 1)
+    }
   }
+
+  let disliked = true
+  await api('rec.dislike', song, wholeSinger, mode).catch(() => { disliked = false })
+  if (disliked) for (const fn of dislikeListeners) fn()
+  if (player.song?.id != song.id) return
+
+  toast(wholeSinger && singer ? `不再推荐 ${singer}` : '已标记不喜欢，后续不再推荐')
+
+  const curIdx = player.queue[player.index]?.id == song.id
+    ? player.index
+    : player.queue.findIndex(s => s.id == song.id)
+
+  if (nativeAudio) {
+    prefetchToken++
+    prefetched = null
+    lastPrefetched = null
+    activePrefetchKey = ''
+    nativeAudio.setNext(null)
+  }
+
+  if (curIdx > -1) {
+    for (let i = player.queue.length - 1; i > curIdx; i--) {
+      const t = player.queue[i]
+      const matchSong = t.id == song.id || normSongKey(t) == songKey
+      const matchSinger = wholeSinger && !!singerLower && singersOf(t.singer).includes(singerLower)
+      if (matchSong || matchSinger) player.queue.splice(i, 1)
+    }
+    player.queue.splice(curIdx, 1)
+    shuffleHistory.length = 0
+  }
+
+  if (!player.queue.length) {
+    stop()
+    return
+  }
+
+  const nextIdx = curIdx > -1 ? curIdx : Math.max(0, player.index + 1)
+  if (nextIdx < player.queue.length) {
+    playIndex(nextIdx, true)
+    if (player.radio && player.queue.length - nextIdx <= 3) void extendQueue()
+    return
+  }
+
+  const canExtend = !player.suppressAutoContinue && (player.radio || (settings.autoContinueMode != 'off' && settings.playMode == 'order'))
+  if (canExtend) {
+    clearAudioSrc()
+    player.playing = false
+    player.index = player.queue.length - 1
+    const tk = token
+    const qv = queueVer
+    player.loading = true
+    const ok = await extendQueue()
+    if (tk != token || qv != queueVer) return
+    player.loading = false
+    const targetIdx = player.index + 1
+    if (ok && targetIdx < player.queue.length) {
+      playIndex(targetIdx, true)
+      return
+    }
+  }
+
+  if (settings.playMode == 'loop') playIndex(0, true)
+  else stop()
 }
 
 const modes = ['order', 'loop', 'shuffle', 'single'] as const
 export const modeNames: Record<string, string> = { order: '顺序播放', loop: '列表循环', shuffle: '随机播放', single: '单曲循环' }
 export const playModes = modes
+const modeToast = (mode: typeof modes[number]) =>
+  mode == 'order' && settings.autoContinueMode != 'off'
+    ? `${modeNames[mode]}（播完自动按${labelFor(settings.autoContinueMode)}续播）`
+    : modeNames[mode]
 export const setMode = (mode: typeof modes[number]) => {
   settings.playMode = mode
-  toast(modeNames[mode] + (mode == 'order' && settings.autoContinue ? '（播完自动续播相似歌曲）' : ''))
+  toast(modeToast(mode))
 }
 export const cycleMode = () => {
   settings.playMode = modes[(modes.indexOf(settings.playMode) + 1) % modes.length]
-  toast(modeNames[settings.playMode] + (settings.playMode == 'order' && settings.autoContinue ? '（播完自动续播相似歌曲）' : ''))
+  toast(modeToast(settings.playMode))
 }
 
 export const setQuality = (quality: string) => {
@@ -748,6 +1158,7 @@ const saveQueue = () => {
       time: Math.floor(player.time),
       source: player.source,
       radio: player.radio,
+      radioMode: player.radioMode,
     }).catch(() => {})
   }, 1200)
 }
@@ -761,6 +1172,9 @@ export const initPlayer = async() => {
     player.queue = saved.songs.map((s: Song) => markRaw(s))
     player.source = saved.source ?? null
     player.radio = !!saved.radio
+    player.radioMode = player.radio
+      ? (isRecMode(saved.radioMode) ? saved.radioMode : (isRecMode(settings.recMode) ? settings.recMode : 'recommend'))
+      : null
     const idx = Math.max(0, Math.min(saved.index ?? 0, player.queue.length - 1))
     player.index = idx
     const song = player.queue[idx]
@@ -772,8 +1186,13 @@ export const initPlayer = async() => {
     token++
     void loadLyric(song, ++lyricToken)
   }
-  watch(() => [player.queue.length, player.index, player.song?.id], saveQueue)
+  watch(() => [player.queue.length, player.index, player.song?.id, player.radio, player.radioMode], saveQueue)
   setInterval(() => { if (player.playing) saveQueue() }, 15_000)
+
+  // 播放中给当前歌曲点了喜欢：纳入本次会话正向种子
+  watch(() => [player.song?.id, isLoved(player.song)] as const, ([id, loved], [prevId, prevLoved]) => {
+    if (id && id == prevId && loved && !prevLoved && player.song) pushCompleted(player.song)
+  })
 
   if ('mediaSession' in navigator) {
     navigator.mediaSession.setActionHandler('play', resume)

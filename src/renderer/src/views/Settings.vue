@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, on, QUALITYS, SOURCES } from '../api'
 import Icon from '../components/Icon.vue'
 import Page from '../components/Page.vue'
@@ -7,7 +7,7 @@ import Slider from '../components/Slider.vue'
 import SyncSettings from '../components/SyncSettings.vue'
 import { importLists } from '../lists'
 import { player, toggleDesktopLyric } from '../player'
-import { settings } from '../settings'
+import { settings, type RecMode } from '../settings'
 import { alertDialog, confirmDialog, go, openImport, openSheet, toast } from '../ui'
 import { isAndroid } from '../platform'
 import { sleepLeft, sleepState } from '../sleep'
@@ -253,6 +253,20 @@ const onBgAlphaChange = (v: number) => {
   flushLyric({ bgAlpha: val })
 }
 const placeLyric = (where: string) => void api('lyric.place', where).catch(() => {})
+
+// ---------- 列表播完自动续播 ----------
+const AUTO_CONTINUE_OPTIONS: Array<{ id: 'off' | RecMode, label: string, hint: string }> = [
+  { id: 'off', label: '关闭', hint: '「顺序播放」模式下，列表播完后停止播放' },
+  { id: 'recommend', label: '推荐', hint: '「顺序播放」播完后，自动续播贴合口味的新歌与重温爱歌' },
+  { id: 'explore', label: '探索', hint: '「顺序播放」播完后，自动跳出舒适圈探索新曲风与语种' },
+  { id: 'comfort', label: '舒适', hint: '「顺序播放」播完后，自动续播你喜欢和收藏歌单里的歌' },
+]
+const autoContinueMode = computed<'off' | RecMode>(() => settings.autoContinueMode ?? (settings.autoContinue ? 'recommend' : 'off'))
+const autoContinueHint = computed(() => AUTO_CONTINUE_OPTIONS.find(o => o.id == autoContinueMode.value)?.hint ?? AUTO_CONTINUE_OPTIONS[1].hint)
+const setAutoContinueMode = (m: 'off' | RecMode) => {
+  settings.autoContinueMode = m
+  settings.autoContinue = m !== 'off'
+}
 </script>
 
 <template>
@@ -313,8 +327,10 @@ const placeLyric = (where: string) => void api('lyric.place', where).catch(() =>
         <div class="tabs"><button v-for="q in QUALITYS" :key="q.id" :class="{ on: settings.quality == q.id }" @click="settings.quality = q.id">{{ q.name }}</button></div>
       </div>
       <div class="item">
-        <div><b>播完自动续播</b><span>「顺序播放」模式下，列表播完后自动接上风格相近的歌</span></div>
-        <button class="switch" :class="{ on: settings.autoContinue }" @click="settings.autoContinue = !settings.autoContinue" />
+        <div><b>列表播完自动续播</b><span>{{ autoContinueHint }}</span></div>
+        <div class="tabs">
+          <button v-for="o in AUTO_CONTINUE_OPTIONS" :key="o.id" :class="{ on: autoContinueMode == o.id }" @click="setAutoContinueMode(o.id)">{{ o.label }}</button>
+        </div>
       </div>
       <div class="item">
         <div><b>自动换源</b><span>一首歌在原平台放不了时，自动换到其他平台的同一首歌</span></div>

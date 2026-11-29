@@ -2,9 +2,8 @@
 import { computed, ref } from 'vue'
 import { formatTime, QUALITYS, qualityName } from '../api'
 import { isLoved, toggleLove } from '../lists'
-import { modeNames, next, player, playModes, prev, seek, setMode, setQuality, toggle, toggleDesktopLyric } from '../player'
-import { settings } from '../settings'
-import { dislike } from '../songMenu'
+import { dislikeCurrent, modeNames, next, player, playModes, prev, seek, setMode, setQuality, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
+import { REC_MODES, settings, type RecMode } from '../settings'
 import { go, openMenu, openSheet } from '../ui'
 import { sleepLeft, sleepState } from '../sleep'
 import { sync } from '../sync'
@@ -37,11 +36,39 @@ const openQualityMenu = (e: MouseEvent) => {
 }
 
 const MODE_SHORT: Record<string, string> = { order: '顺序', loop: '循环', shuffle: '随机', single: '单曲' }
+const MODE_MENU_DESC: Record<RecMode, string> = {
+  comfort: '只听喜欢和收藏歌单',
+  recommend: '80% 新歌 + 20% 重温',
+  explore: '跳出舒适圈发现新风格',
+}
+const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
+const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
+const activeModeMeta = computed(() => REC_MODES.find(m => m.id == activeRadioMode.value) ?? REC_MODES[1])
+const canDislike = computed(() => {
+  const s = player.song
+  if (!s || s._comfort || s._revisit) return false
+  if (player.radio && player.radioMode === 'comfort') return false
+  if (s._reason && COMFORT_REASONS.has(s._reason)) return false
+  return (player.radio && player.radioMode !== 'comfort') || !!s._rec || !!s._reason || player.source?.type == 'daily'
+})
+
+/** 随心听模式切换：不打断当前曲，立即替换后续队列 */
+const openRadioModeMenu = (e: MouseEvent) => {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  openMenu({ x: rect.left - 30, y: rect.top - 8 - REC_MODES.length * 36 }, REC_MODES.map(m => ({
+    label: `${m.short} · ${MODE_MENU_DESC[m.id]}`,
+    icon: activeRadioMode.value == m.id ? 'check' : (m.id == 'comfort' ? 'heart' : m.id == 'explore' ? 'discover' : 'sparkle'),
+    action: () => { if (activeRadioMode.value != m.id) void switchRadioMode(m.id) },
+  })))
+}
+
 /** 播放模式：点开菜单直接选，不用一下一下轮着切 */
 const openModeMenu = (e: MouseEvent) => {
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const autoMode = settings.autoContinueMode ?? (settings.autoContinue ? 'recommend' : 'off')
+  const autoSuffix = autoMode == 'off' ? '' : `（播完${REC_MODES.find(x => x.id == autoMode)?.short ?? '推荐'}续播）`
   openMenu({ x: rect.left - 30, y: rect.top - 8 - playModes.length * 36 }, playModes.map(m => ({
-    label: modeNames[m] + (m == 'order' && settings.autoContinue ? '（播完续播相似歌曲）' : ''),
+    label: modeNames[m] + (m == 'order' ? autoSuffix : ''),
     icon: settings.playMode == m ? 'check' : m,
     action: () => setMode(m),
   })))
@@ -75,7 +102,7 @@ const locate = () => {
         <button class="icon-btn love" :class="{ loved: isLoved(player.song) }" :title="isLoved(player.song) ? '取消喜欢' : '喜欢'" @click="toggleLove(player.song)">
           <Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="19" />
         </button>
-        <button v-if="player.song._rec || player.song._reason || player.radio || player.source?.type == 'daily'" class="icon-btn" title="不喜欢这首推荐，以后不再推荐并切到下一首" @click="dislike(player.song)">
+        <button v-if="canDislike" class="icon-btn dislike" title="不喜欢这首，以后不再推荐并切到下一首" @click="dislikeCurrent(false)">
           <Icon name="ban" :size="17" />
         </button>
       </template>
@@ -85,14 +112,25 @@ const locate = () => {
 
     <div class="center">
       <div class="controls">
-        <button class="mode" :class="{ on: settings.playMode != 'order' }" :title="`播放模式：${modeNames[settings.playMode]}（点击切换）`" @click="openModeMenu"><Icon :name="settings.playMode" :size="17" /><span>{{ MODE_SHORT[settings.playMode] }}</span></button>
+        <div class="wing wing-l">
+          <button
+            v-if="player.radio"
+            class="radio-pill"
+            :class="'m-' + activeRadioMode"
+            :title="`随心听：${activeModeMeta.label}（点击切换）`"
+            @click="openRadioModeMenu"
+          ><span>{{ activeModeMeta.short }}</span><Icon name="down" :size="12" /></button>
+          <button class="mode" :class="{ on: settings.playMode != 'order' }" :title="`播放模式：${modeNames[settings.playMode]}（点击切换）`" @click="openModeMenu"><Icon :name="settings.playMode" :size="17" /><span>{{ MODE_SHORT[settings.playMode] }}</span></button>
+        </div>
         <button class="icon-btn big" title="上一首 (Ctrl+←)" @click="prev"><Icon name="prev" :size="22" /></button>
         <button class="play" :title="player.playing ? '暂停 (空格)' : '播放 (空格)'" @click="toggle">
           <span v-if="player.loading" class="spinner light" />
           <Icon v-else :name="player.playing ? 'pause' : 'play'" :size="22" />
         </button>
         <button class="icon-btn big" title="下一首 (Ctrl+→)" @click="next()"><Icon name="next" :size="22" /></button>
-        <span class="side"><button class="icon-btn" :class="{ on: player.lyricWindow }" title="桌面歌词" @click="toggleDesktopLyric"><span class="ci">词</span></button></span>
+        <div class="wing wing-r">
+          <button class="icon-btn" :class="{ on: player.lyricWindow }" title="桌面歌词" @click="toggleDesktopLyric"><span class="ci">词</span></button>
+        </div>
       </div>
       <div class="progress">
         <span class="time">{{ formatTime(shownTime) }}</span>
@@ -120,7 +158,7 @@ const locate = () => {
 
 <style scoped>
 .player-bar {
-  height: 78px; flex: none; display: grid; grid-template-columns: minmax(220px, 1fr) minmax(360px, 1.3fr) minmax(220px, 1fr); align-items: center; gap: 16px;
+  height: 78px; flex: none; display: grid; grid-template-columns: minmax(220px, 1fr) minmax(396px, 1.3fr) minmax(220px, 1fr); align-items: center; gap: 16px;
   padding: 0 20px; background: var(--panel-strong); border-top: 1px solid var(--border); backdrop-filter: blur(24px); position: relative; z-index: 30;
 }
 .left { display: flex; align-items: center; gap: 12px; min-width: 0; }
@@ -133,18 +171,30 @@ const locate = () => {
 .from { display: flex; align-items: center; gap: 3px; max-width: 100%; font-size: 11px; color: var(--text3); width: fit-content; transition: color .15s; }
 .from:hover { color: var(--accent); }
 .love.loved { color: #ff4d6d; }
+.dislike:hover { color: var(--danger); }
 .idle { font-size: 13px; padding-left: 4px; }
 .remote { position: absolute; left: 20px; bottom: 84px; max-width: 420px; }
 
 .center { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .controls { display: flex; align-items: center; justify-content: center; gap: 10px; }
 .icon-btn.big { width: 36px; height: 36px; color: var(--text); }
-/* 播放模式按钮：图标 + 文字，和右边的「词」对称占位，播放键保持在正中 */
-.mode, .side { width: 68px; flex: none; }
-.mode { display: flex; align-items: center; justify-content: flex-end; gap: 4px; height: 30px; padding: 0 8px; border-radius: 15px; font-size: 12px; font-weight: 600; color: var(--text2); transition: all .15s; }
+/* 两侧等宽弹性占位：不管有没有随心听模式胶囊，播放键始终保持在正中 */
+.wing { flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; }
+.wing-l { justify-content: flex-end; }
+.wing-r { justify-content: flex-start; }
+.mode { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 30px; padding: 0 8px; border-radius: 15px; font-size: 12px; font-weight: 600; color: var(--text2); transition: all .15s; flex: none; white-space: nowrap; }
 .mode:hover { background: var(--hover); color: var(--text); }
 .mode.on { color: var(--accent); }
-.side { display: flex; }
+.radio-pill {
+  display: inline-flex; align-items: center; gap: 2px; height: 24px; padding: 0 8px; border-radius: 12px;
+  font-size: 11.5px; font-weight: 700; flex: none; white-space: nowrap; transition: filter .15s, background .15s;
+  color: var(--accent); background: var(--active); border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.radio-pill.m-comfort { color: #d6407a; background: rgba(229, 72, 128, 0.12); border-color: rgba(229, 72, 128, 0.24); }
+.radio-pill.m-explore { color: #0b98a8; background: rgba(14, 165, 183, 0.13); border-color: rgba(14, 165, 183, 0.26); }
+:root[data-theme='dark'] .radio-pill.m-comfort { color: #ff7fa8; }
+:root[data-theme='dark'] .radio-pill.m-explore { color: #36d7e6; }
+.radio-pill:hover { filter: brightness(1.06); }
 .play {
   width: 42px; height: 42px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #fff; background: var(--grad);
   box-shadow: 0 6px 18px rgba(42, 98, 255, 0.35); transition: transform .12s, filter .15s;

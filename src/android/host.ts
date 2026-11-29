@@ -110,11 +110,13 @@ const api: Record<string, (...args: any[]) => any> = {
   'stats.recent': rec.recentSongs,
   'stats.counts': rec.songCounts,
   'stats.clear': rec.clearStats,
+  'rec.stream': rec.stream,
   'rec.daily': rec.daily,
   'rec.radio': rec.radio,
   'rec.similar': rec.similarSongs,
   'rec.discover': rec.discover,
   'rec.dislike': rec.dislike,
+  'rec.profile': rec.profileSummary,
 
   'import.playlist': (text: string, hint = '') => importPlaylist(text, hint, p => emit('import:progress', p)),
   'import.cancel': cancelImport,

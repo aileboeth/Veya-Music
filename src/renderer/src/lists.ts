@@ -12,6 +12,8 @@ export interface MyList {
   sourceListId?: string
   /** 用户从这个（收藏/导入来的）歌单里删掉的歌曲 id：「同步更新」时不再加回来 */
   removed?: string[]
+  /** 是否从「舒适模式」曲池排除（仅非「我喜欢」歌单可设） */
+  excludeComfort?: boolean
   createdAt?: number
 }
 
@@ -22,7 +24,10 @@ export const loveList = computed(() => lists.find(l => l.id == 'love')!)
 const loveIds = computed(() => new Set(loveList.value?.songs.map(s => s.id)))
 export const isLoved = (song: Song | null | undefined) => !!song && loveIds.value.has(song.id)
 
-const raw = (songs: Song[]) => songs.map(s => markRaw({ ...s, _reason: undefined, _playedAt: undefined }))
+const raw = (songs: Song[]) => songs.map(s => {
+  const { _reason, _playedAt, _rec, _revisit, _bucketId, _comfort, ...rest } = s as any
+  return markRaw(rest as Song)
+})
 
 // 版本号：歌单被同步改写过以后，拿着旧版本号的保存会被主进程拒绝（避免覆盖掉刚同步来的歌）
 let ver = 0
@@ -43,14 +48,27 @@ const reloadLists = async() => {
   }
 }
 
+const persist = () => {
+  if (loaded && reloadDepth == 0) void api('data.save', 'lists', lists, ver).catch(() => {})
+}
+
 export const initLists = async() => {
   await reloadLists()
   loaded = true
-  watch(lists, () => { if (loaded && reloadDepth == 0) void api('data.save', 'lists', lists, ver).catch(() => {}) }, { deep: true })
+  watch(lists, persist, { deep: true })
   on('data:changed', (key: string) => { if (key == 'lists') void reloadLists() })
 }
 
 export const getList = (id: string) => lists.find(l => l.id == id)
+
+export function toggleExcludeComfort(id: string): boolean {
+  if (id === 'love') return false
+  const l = getList(id)
+  if (!l) return false
+  l.excludeComfort = !l.excludeComfort
+  persist()
+  return l.excludeComfort
+}
 
 export const createList = (name: string, songs: Song[] = [], extra: Partial<MyList> = {}) => {
   const seen = new Set<string>()

@@ -5,7 +5,8 @@ import Cover from '../components/Cover.vue'
 import Icon from '../components/Icon.vue'
 import ListCard from '../components/ListCard.vue'
 import Page from '../components/Page.vue'
-import { player, playList, startPersonalRadio, toggle } from '../player'
+import { player, playList, startSmartRadio, switchRadioMode, toggle } from '../player'
+import { REC_MODES, settings, type RecMode } from '../settings'
 import { dislikeVersion, openSongMenu } from '../songMenu'
 import { go } from '../ui'
 
@@ -69,7 +70,19 @@ const playDaily = (index = 0) => {
   playList(songs, index, dailySource)
 }
 const dailyPlaying = computed(() => player.source?.type == 'daily' && player.playing)
-const radioPlaying = computed(() => player.source?.name == '私人电台' && player.playing)
+const activeMode = computed<RecMode>(() => (player.radio && player.radioMode) ? player.radioMode : (settings.recMode ?? 'recommend'))
+const activeModeMeta = computed(() => REC_MODES.find(m => m.id == activeMode.value) ?? REC_MODES[1])
+const radioPlaying = computed(() => player.radio && player.playing)
+const modeIcon = (id: RecMode) => id == 'comfort' ? 'heart' : id == 'explore' ? 'discover' : 'sparkle'
+const pickMode = (mode: RecMode) => {
+  if (player.radio && player.radioMode == mode) return toggle()
+  if (player.radio) return void switchRadioMode(mode)
+  void startSmartRadio(mode)
+}
+const toggleRadio = () => {
+  if (player.radio) return toggle()
+  void startSmartRadio(activeMode.value)
+}
 const playBoard = (b: { id: string, name: string }, index: number) => {
   void api('board.detail', b.id)
     .then(r => playList(r.list, index, { type: 'board', name: b.name, route: { name: 'boards', params: { source: b.id.split('__')[0], id: b.id } } }))
@@ -93,20 +106,39 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
           <h2>每日推荐</h2>
           <p v-if="dailyLoading">正在根据你的口味挑歌…</p>
           <p v-else-if="daily?.cold">多听、多收藏几首，推荐会越来越懂你</p>
-          <p v-else>根据你的听歌记录生成 · 每天凌晨 4 点更新</p>
+          <p v-else>80% 口味新歌 + 20% 曲库重温 · 每天凌晨 4 点更新</p>
         </div>
         <div class="covers">
           <Cover v-for="s in (daily?.songs ?? []).slice(0, 4)" :key="s.id" :src="s.img" :text="s.name" :size="46" :radius="10" />
         </div>
         <button class="hero-play" :title="dailyPlaying ? '暂停' : '播放每日推荐'" @click.stop="toggleDaily"><Icon :name="dailyPlaying ? 'pause' : 'play'" :size="24" /></button>
       </div>
-      <div class="hero radio" @click="startPersonalRadio()">
-        <div class="waves"><i v-for="n in 5" :key="n" :class="{ on: radioPlaying }" /></div>
-        <div class="txt">
-          <h2>私人电台</h2>
-          <p>从你最近爱听的歌出发，无限播放相似好歌</p>
+      <div class="hero radio" :class="'m-' + activeMode" @click="toggleRadio">
+        <div class="radio-top">
+          <div class="waves"><i v-for="n in 5" :key="n" :class="{ on: radioPlaying }" /></div>
+          <div class="txt">
+            <div class="radio-title">
+              <h2>随心听</h2>
+              <span v-if="player.radio" class="live-badge">{{ radioPlaying ? '播放中' : '已暂停' }} · {{ activeModeMeta.short }}</span>
+            </div>
+            <p class="mode-desc">{{ activeModeMeta.desc }}</p>
+          </div>
+          <button class="hero-play" :title="radioPlaying ? '暂停随心听' : `开始${activeModeMeta.label}`" @click.stop="toggleRadio">
+            <Icon :name="radioPlaying ? 'pause' : 'play'" :size="24" />
+          </button>
         </div>
-        <button class="hero-play" title="开始私人电台"><Icon name="radio" :size="24" /></button>
+        <div class="mode-pills" @click.stop>
+          <button
+            v-for="m in REC_MODES" :key="m.id"
+            class="mode-pill"
+            :class="{ on: activeMode == m.id, live: player.radio && player.radioMode == m.id }"
+            :title="m.desc"
+            @click="pickMode(m.id)"
+          >
+            <Icon :name="modeIcon(m.id)" :size="14" />
+            <span>{{ m.short }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -115,7 +147,7 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
       <div class="guess">
         <div
           v-for="(s, i) in daily.songs.slice(0, 9)" :key="s.id" class="g-item" :class="{ on: player.song?.id == s.id }"
-          @click="playDaily(i)" @contextmenu="openSongMenu($event, s, { recommend: true, play: () => playDaily(i) })"
+          @click="playDaily(i)" @contextmenu="openSongMenu($event, s, { recommend: !s._comfort && !s._revisit, play: () => playDaily(i) })"
         >
           <Cover :src="s.img" :text="s.name" :size="52" :radius="10" />
           <div class="t">
@@ -157,26 +189,42 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
 <style scoped>
 .notice { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 16px; margin-bottom: 16px; border-radius: 12px; background: rgba(255, 170, 40, 0.14); color: #b06a00; text-align: left; }
 :root[data-theme='dark'] .notice { color: #ffc266; }
-.heroes { display: grid; grid-template-columns: 1.25fr 1fr; gap: 18px; }
-.hero { position: relative; height: 150px; border-radius: 20px; padding: 22px 24px; display: flex; align-items: center; gap: 18px; overflow: hidden; cursor: pointer; color: #fff; transition: transform .2s, box-shadow .2s; box-shadow: var(--shadow-sm); }
+.heroes { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 18px; }
+.hero { position: relative; min-height: 156px; border-radius: 20px; padding: 20px 22px; display: flex; align-items: center; gap: 18px; overflow: hidden; cursor: pointer; color: #fff; transition: transform .2s, box-shadow .2s, background .3s; box-shadow: var(--shadow-sm); min-width: 0; }
 .hero:hover { transform: translateY(-3px); box-shadow: var(--shadow); }
 .hero.daily { background: linear-gradient(120deg, #12cfd6 0%, #2a8bff 45%, #6a4dfc 100%); }
-.hero.radio { background: linear-gradient(120deg, #7a4dfb 0%, #b04df0 55%, #ff6fa8 120%); }
+.hero.radio { flex-direction: column; align-items: stretch; justify-content: space-between; gap: 12px; padding: 18px 20px; background: linear-gradient(125deg, #7a4dfb 0%, #b04df0 55%, #ff6fa8 120%); }
+.hero.radio.m-comfort { background: linear-gradient(125deg, #df5487 0%, #9b4df0 58%, #5e63f6 120%); }
+.hero.radio.m-recommend { background: linear-gradient(125deg, #7a4dfb 0%, #b04df0 55%, #ff6fa8 120%); }
+.hero.radio.m-explore { background: linear-gradient(125deg, #0ea5b7 0%, #3b63f6 55%, #7c3aed 120%); }
+.radio-top { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.radio-title { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }
 .hero h2 { margin: 0 0 6px; font-size: 22px; }
-.hero p { margin: 0; font-size: 13px; opacity: .88; }
+.hero.radio h2 { margin: 0; }
+.live-badge { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 10px; background: rgba(255, 255, 255, 0.22); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.hero p { margin: 0; font-size: 13px; opacity: .88; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.mode-desc { -webkit-line-clamp: 1 !important; font-size: 12.5px !important; }
+.mode-pills { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 4px; border-radius: 14px; background: rgba(0, 0, 0, 0.16); min-width: 0; }
+.mode-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 32px; padding: 0 8px; border-radius: 10px; font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, 0.88); transition: background .15s, color .15s, transform .1s; min-width: 0; white-space: nowrap; }
+.mode-pill:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.mode-pill.on { background: rgba(255, 255, 255, 0.96); color: #5b3df5; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18); }
+.hero.radio.m-comfort .mode-pill.on { color: #c73b73; }
+.hero.radio.m-explore .mode-pill.on { color: #196be6; }
+.mode-pill:active { transform: scale(0.97); }
 .txt { min-width: 0; flex: 1; }
 .date { width: 70px; height: 76px; border-radius: 16px; background: rgba(255, 255, 255, 0.2); display: flex; flex-direction: column; align-items: center; justify-content: center; backdrop-filter: blur(6px); flex: none; }
 .date b { font-size: 30px; line-height: 1; }
 .date span { font-size: 12px; margin-top: 4px; opacity: .9; }
-.hero p { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .covers { display: flex; flex: none; padding-left: 12px; }
 .covers > * { margin-left: -12px; border: 2px solid rgba(255, 255, 255, 0.7); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2); }
-@media (max-width: 1250px) { .covers { display: none; } }
-.hero-play { width: 52px; height: 52px; border-radius: 50%; background: rgba(255, 255, 255, 0.95); color: #2a62ff; display: flex; align-items: center; justify-content: center; flex: none; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22); transition: transform .15s; }
-.hero.radio .hero-play { color: #8a46fb; }
+@media (max-width: 1320px) { .covers { display: none; } }
+.hero-play { width: 50px; height: 50px; border-radius: 50%; background: rgba(255, 255, 255, 0.95); color: #2a62ff; display: flex; align-items: center; justify-content: center; flex: none; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22); transition: transform .15s; }
+.hero.radio .hero-play { color: #8a46fb; width: 46px; height: 46px; }
+.hero.radio.m-comfort .hero-play { color: #c73b73; }
+.hero.radio.m-explore .hero-play { color: #196be6; }
 .hero-play:hover { transform: scale(1.08); }
-.waves { display: flex; align-items: center; gap: 5px; height: 60px; width: 70px; justify-content: center; flex: none; }
-.waves i { width: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.85); height: 30%; }
+.waves { display: flex; align-items: center; gap: 4px; height: 44px; width: 48px; justify-content: center; flex: none; }
+.waves i { width: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.85); height: 30%; }
 .waves i:nth-child(2) { height: 65%; } .waves i:nth-child(3) { height: 100%; } .waves i:nth-child(4) { height: 55%; } .waves i:nth-child(5) { height: 25%; }
 .waves i.on { animation: wave 1s ease-in-out infinite; transform-origin: center; }
 .waves i.on:nth-child(2) { animation-delay: -.2s; } .waves i.on:nth-child(3) { animation-delay: -.4s; } .waves i.on:nth-child(4) { animation-delay: -.6s; } .waves i.on:nth-child(5) { animation-delay: -.8s; }
@@ -206,4 +254,23 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
   .guess { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .boards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+@media (max-width: 880px) {
+  .heroes { grid-template-columns: minmax(0, 1fr); }
+}
+
+:root.mobile .heroes { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+:root.mobile .hero { height: auto; min-height: 0; padding: 14px 16px; border-radius: 18px; }
+:root.mobile .hero:hover { transform: none; box-shadow: var(--shadow-sm); }
+:root.mobile .hero.daily { flex-direction: row; align-items: center; gap: 12px; }
+:root.mobile .hero.radio { flex-direction: column; align-items: stretch; gap: 10px; }
+:root.mobile .hero .date { width: 48px; height: 52px; border-radius: 12px; }
+:root.mobile .hero .date b { font-size: 22px; }
+:root.mobile .hero .waves { width: 34px; height: 34px; gap: 3px; }
+:root.mobile .hero .waves i { width: 4px; }
+:root.mobile .hero .hero-play { position: static; width: 42px; height: 42px; }
+:root.mobile .hero h2 { font-size: 18px; margin-bottom: 3px; }
+:root.mobile .hero.radio h2 { margin-bottom: 0; }
+:root.mobile .radio-top { gap: 10px; }
+:root.mobile .mode-pill { height: 34px; font-size: 13px; }
+:root.mobile .mode-pill:not(.on):hover { background: none; }
 </style>

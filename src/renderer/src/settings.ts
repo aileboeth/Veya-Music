@@ -1,6 +1,17 @@
 import { nextTick, reactive, watch } from 'vue'
 import { api, on } from './api'
 
+export type RecMode = 'comfort' | 'recommend' | 'explore'
+
+export const REC_MODES: { id: RecMode; label: string; short: string; desc: string }[] = [
+  { id: 'comfort', label: '舒适模式', short: '舒适', desc: '只听喜欢和收藏歌单里的歌' },
+  { id: 'recommend', label: '推荐模式', short: '推荐', desc: '按喜欢和歌单推荐，80% 新歌 + 20% 熟歌' },
+  { id: 'explore', label: '探索模式', short: '探索', desc: '跳出舒适圈，全维度发现新曲风与语种' },
+]
+
+const isRecMode = (v: any): v is RecMode => v == 'comfort' || v == 'recommend' || v == 'explore'
+const isAutoContinueMode = (v: any): v is 'off' | RecMode => v == 'off' || isRecMode(v)
+
 const DEFAULT_PROXY = { mode: 'system' as const, host: '127.0.0.1', port: 7890, scope: 'update' as const }
 const DEFAULT_DESKTOP_LYRIC = { fontSize: 30, locked: false, color: 'aurora' }
 const DEFAULT_NOW_PLAYING = { layout: 'side' as const, visual: 'ring' as const }
@@ -10,6 +21,10 @@ export const settings = reactive({
   dark: false,
   quality: '320k',
   playMode: 'order' as 'order' | 'loop' | 'shuffle' | 'single',
+  /** 默认的随心听 / 推荐模式 */
+  recMode: 'recommend' as RecMode,
+  /** 列表播完自动续播模式（与旧版布尔值 autoContinue 保持同步） */
+  autoContinueMode: 'recommend' as 'off' | RecMode,
   autoContinue: true,
   autoSwitchSource: true,
   /** auto = 按测速和历史表现优先用快的音源；manual = 按音源列表的顺序 */
@@ -47,6 +62,20 @@ const applySettings = (saved: any) => {
   if (!saved || typeof saved != 'object') return
   const { proxy, desktopLyric, nowPlaying, ...rest } = saved
   Object.assign(settings, definedEntries(rest))
+  if (!isRecMode(settings.recMode)) settings.recMode = 'recommend'
+  // 兼容旧版只存了布尔值 autoContinue（没有 autoContinueMode）的设置
+  if (saved.autoContinueMode !== undefined && isAutoContinueMode(saved.autoContinueMode)) {
+    settings.autoContinueMode = saved.autoContinueMode
+    settings.autoContinue = saved.autoContinueMode !== 'off'
+  } else if (saved.autoContinue === false) {
+    settings.autoContinueMode = 'off'
+    settings.autoContinue = false
+  } else if (saved.autoContinue === true) {
+    if (!isRecMode(settings.autoContinueMode)) settings.autoContinueMode = 'recommend'
+    settings.autoContinue = true
+  } else if (!isAutoContinueMode(settings.autoContinueMode)) {
+    settings.autoContinueMode = settings.autoContinue ? 'recommend' : 'off'
+  }
   if (proxy && typeof proxy == 'object') {
     Object.assign(settings.proxy, DEFAULT_PROXY, definedEntries(proxy))
   }
@@ -81,6 +110,16 @@ export const initSettings = async() => {
   media.addEventListener('change', applyTheme)
   loaded = true
   watch(() => settings.theme, applyTheme)
+  watch(() => settings.autoContinueMode, m => {
+    if (reloadDepth > 0) return
+    const enabled = m !== 'off'
+    if (settings.autoContinue !== enabled) settings.autoContinue = enabled
+  }, { flush: 'sync' })
+  watch(() => settings.autoContinue, enabled => {
+    if (reloadDepth > 0) return
+    if (!enabled && settings.autoContinueMode !== 'off') settings.autoContinueMode = 'off'
+    else if (enabled && settings.autoContinueMode === 'off') settings.autoContinueMode = 'recommend'
+  }, { flush: 'sync' })
   watch(settings, () => {
     if (loaded && reloadDepth == 0) void api('data.save', 'settings', settings, ver).catch(() => {})
   }, { deep: true })

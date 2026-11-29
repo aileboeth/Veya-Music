@@ -5,8 +5,11 @@
 import { reactive, watch } from 'vue'
 import { api, on, type Song } from './api'
 import { addNext, getTime, pause, player, playList, playSong, resume, seek } from './player'
+import { settings, type RecMode } from './settings'
 import { npOf, sync } from './sync'
 import { confirmDialog, toast } from './ui'
+
+const isRecMode = (v: any): v is RecMode => v == 'comfort' || v == 'recommend' || v == 'explore'
 
 export const remote = reactive({
   /** 正在跟着哪台设备一起听（设备 id） */
@@ -32,7 +35,7 @@ const nameOf = (id: string) => sync.devices.find(d => d.id == id)?.name || '另�
 const isDeviceOnline = (id: string) => sync.devices.some(d => d.id == id && d.online)
 /** 发给对方的歌曲信息（去掉临时字段） */
 const slim = (s: Song): Song => {
-  const { _reason, _playedAt, ...rest } = s as any
+  const { _reason, _playedAt, _rec, _revisit, _bucketId, _comfort, ...rest } = s as any
   return rest
 }
 
@@ -115,13 +118,19 @@ const myState = () => ({
   playing: player.playing,
   source: player.source,
   radio: player.radio,
+  radioMode: player.radioMode,
 })
 
 const applyState = (data: any, from: string) => {
   if (!data?.queue?.length) return toast(`${nameOf(from)} 没有在放歌`)
   const elapsed = data.playing ? Math.max(0, (serverNow() - (data.at ?? serverNow())) / 1000) : 0
   const start = Math.max(0, (data.time ?? 0) + elapsed)
-  playList(data.queue, data.index ?? 0, data.source ?? { type: 'handoff', name: `来自${nameOf(from)}` }, start, data.playing !== false)
+  const radioMode: RecMode | null = isRecMode(data.radioMode) ? data.radioMode : null
+  playList(data.queue, data.index ?? 0, data.source ?? { type: 'handoff', name: `来自${nameOf(from)}` }, start, data.playing !== false, radioMode)
+  if (typeof data.radio == 'boolean') player.radio = data.radio
+  player.radioMode = player.radio
+    ? (radioMode ?? (isRecMode(settings.recMode) ? settings.recMode : 'recommend'))
+    : null
   toast(`已接过 ${nameOf(from)} 的播放`, 'success')
 }
 
@@ -330,7 +339,7 @@ const onCmd = async(msg: any) => {
     case 'play.song':
       if (!data.song) return
       if (data.mode == 'next' && player.song) addNext([data.song])
-      else playSong(data.song)
+      else playSong(data.song, { type: 'remote', name: `来自${nameOf(from)}` })
       toast(`${nameOf(from)} 推来了《${data.song.name}》`, 'success')
       break
     case 'together.invite': {

@@ -3,8 +3,8 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { on, qualityName, sourceName, thumb } from '../api'
 import { isLoved, toggleLove } from '../lists'
-import { getTime, player, seek, startRadio } from '../player'
-import { settings } from '../settings'
+import { dislikeCurrent, getTime, player, seek, startRadio, switchRadioMode } from '../player'
+import { REC_MODES, settings, type RecMode } from '../settings'
 import { download } from '../songMenu'
 import { go, pickListFor } from '../ui'
 import Cover from './Cover.vue'
@@ -107,6 +107,16 @@ const searchSinger = () => {
   player.showNowPlaying = false
   go('search', { text: player.song.singer.split(/、|&/)[0] })
 }
+
+const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
+const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
+const canDislike = computed(() => {
+  const s = player.song
+  if (!s || s._comfort || s._revisit) return false
+  if (player.radio && player.radioMode === 'comfort') return false
+  if (s._reason && COMFORT_REASONS.has(s._reason)) return false
+  return (player.radio && player.radioMode !== 'comfort') || !!s._rec || !!s._reason || player.source?.type == 'daily'
+})
 </script>
 
 <template>
@@ -122,6 +132,15 @@ const searchSinger = () => {
         <button class="icon-btn" title="收起" @click="player.showNowPlaying = false"><Icon name="down" :size="22" /></button>
         <button class="pill" title="切换布局：封面在左侧 / 封面居中在上" @click="cycle('layout', ['side', 'center'])">{{ LAYOUT_NAME[np.layout] }}</button>
         <button class="pill" title="切换律动效果：环形 / 波浪音符 / 频谱 / 关闭" @click="cycle('visual', ['ring', 'wave', 'bars', 'off'])">{{ VISUAL_NAME[np.visual] }}</button>
+        <div v-if="player.radio" class="radio-pills" title="切换随心听模式（不打断当前歌曲，下一首起生效）">
+          <Icon name="radio" :size="14" class="rp-ic" />
+          <button
+            v-for="m in REC_MODES" :key="m.id"
+            :class="{ on: activeRadioMode == m.id }"
+            :title="`${m.label}：${m.desc}`"
+            @click="activeRadioMode != m.id && switchRadioMode(m.id)"
+          >{{ m.short }}</button>
+        </div>
       </header>
       <!-- 波浪 / 频谱铺在页面底部 -->
       <div v-if="np.visual == 'wave' || np.visual == 'bars'" class="viz-bottom" :class="np.visual"><Visualizer :type="np.visual" :playing="player.playing" :frozen="!winVisible" /></div>
@@ -138,8 +157,12 @@ const searchSinger = () => {
             <span v-if="player.song.albumName">{{ player.song.albumName }} · </span>{{ sourceName((player.info?.song ?? player.song).source) }}
             <span v-if="player.info"> · {{ qualityName(player.info.quality) }}</span>
           </div>
+          <div v-if="player.song._reason" class="reason-pill" :title="player.song._reason">
+            <Icon name="sparkle" :size="12" /><span class="ellipsis">{{ player.song._reason }}</span>
+          </div>
           <div class="acts">
             <button class="icon-btn" :class="{ loved: isLoved(player.song) }" title="喜欢" @click="toggleLove(player.song)"><Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="21" /></button>
+            <button v-if="canDislike" class="icon-btn dislike" title="不喜欢这首" @click="dislikeCurrent(false)"><Icon name="ban" :size="20" /></button>
             <button class="icon-btn" title="添加到歌单" @click="pickListFor([player.song])"><Icon name="plus" :size="21" /></button>
             <button class="icon-btn" title="下载" @click="download([player.song])"><Icon name="download" :size="21" /></button>
             <button class="icon-btn" title="相似歌曲电台" @click="startRadio(player.song)"><Icon name="radio" :size="21" /></button>
@@ -200,7 +223,11 @@ header .pill:hover { color: var(--accent); background: var(--panel-strong); }
 .l-center .cover-wrap { margin: 6px 0 12px; }
 .l-center.ring .cover-wrap { margin: 62px 0 70px; }
 .l-center .name { font-size: 19px; }
-.l-center .album, .l-center .acts { display: none; }
+.l-center .album { display: none; }
+.l-center .reason-pill { margin-top: 2px; height: 20px; font-size: 11px; }
+.l-center .acts { margin-top: 6px; gap: 8px; }
+.l-center .acts .icon-btn { width: 32px; height: 32px; }
+.l-center .acts .icon-btn :deep(svg) { width: 17px; height: 17px; }
 .l-center .right { width: min(760px, 100%); }
 .l-center .lyric { text-align: center; }
 .l-center .line { transform-origin: center; font-size: 22px; padding: 8px 18px; }
@@ -268,11 +295,27 @@ header .pill:hover { color: var(--accent); background: var(--panel-strong); }
 header .icon-btn { color: var(--text2); }
 header .pill { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.22); backdrop-filter: blur(16px); }
 header .pill:hover { color: #fff; background: rgba(255, 255, 255, 0.22); }
+header .radio-pills {
+  -webkit-app-region: no-drag; display: inline-flex; align-items: center; gap: 2px; height: 28px; padding: 2px 3px 2px 8px; margin-left: 10px;
+  border-radius: 14px; background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.22); backdrop-filter: blur(16px);
+}
+header .radio-pills .rp-ic { color: rgba(255, 255, 255, 0.8); margin-right: 3px; }
+header .radio-pills button {
+  height: 22px; padding: 0 9px; border-radius: 11px; font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, 0.78); transition: background .15s, color .15s;
+}
+header .radio-pills button:hover { color: #fff; background: rgba(255, 255, 255, 0.14); }
+header .radio-pills button.on { background: rgba(255, 255, 255, 0.92); color: #1d2a49; font-weight: 700; }
+.reason-pill {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 90%; height: 22px; padding: 0 10px; margin-top: 4px;
+  border-radius: 11px; font-size: 11.5px; color: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.18);
+}
 .big-cover { box-shadow: 0 26px 70px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.14); }
 .name { text-shadow: 0 2px 14px rgba(0, 0, 0, 0.25); }
 .singer:hover { color: #fff; text-decoration: underline; }
 .acts .icon-btn { background: rgba(255, 255, 255, 0.13); border: 1px solid rgba(255, 255, 255, 0.2); color: #fff; backdrop-filter: blur(14px); }
 .acts .icon-btn:hover { background: rgba(255, 255, 255, 0.26); color: #fff; }
+.acts .icon-btn.dislike:hover { background: rgba(255, 90, 105, 0.32); border-color: rgba(255, 130, 140, 0.48); }
 .line { text-shadow: 0 2px 16px rgba(0, 0, 0, 0.18); }
 .line.on { --dim: rgba(255, 255, 255, 0.4); }
 .dots i { background: #fff; }
