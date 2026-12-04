@@ -1,13 +1,22 @@
 // 手机版的「audio 元素」：接口和 HTMLAudioElement 一样（播放器代码不用改），实际由原生的 ExoPlayer 播放，
-// 这样切到后台、锁屏后也能继续播放，通知栏 / 耳机按键也能控制
+// 这样切到后台、锁屏后也能继续播放，通知栏 / 耳机按键 / vivo 原子随身听也能控制
 // 原生层通过 window.__veyaNativePlayer 提供：cmd(操作, 参数) 和 on(事件回调)
 
 interface Bridge { cmd(op: string, data?: any): void, on(fn: (e: any) => void): void }
+
+export interface NativeNextItem {
+  url: string
+  id: string
+  loadId: number
+  meta: any
+}
 
 export class NativeAudio extends EventTarget {
   preload = 'auto'
   crossOrigin: string | null = null
   error: { code: number, message: string } | null = null
+  /** 最近一次 sync 回报（供 initPlayer 异步读完队列后补对齐，避免渲染进程重建竞态） */
+  lastSync: { loadId: number, playing: boolean, buffering: boolean, url: string, songId?: string, ahead?: number, pos?: number, dur?: number } | null = null
   private bridge: Bridge
   private _src = ''
   private _paused = true
@@ -61,6 +70,16 @@ export class NativeAudio extends EventTarget {
           this.fire('durationchange')
         }
         this.buffering = !!e.buffering
+        this.lastSync = {
+          loadId: e.loadId,
+          playing: !!e.playing,
+          buffering: !!e.buffering,
+          url: e.url ?? '',
+          songId: e.songId || undefined,
+          ahead: typeof e.ahead == 'number' ? e.ahead : undefined,
+          pos: typeof e.pos == 'number' ? e.pos : undefined,
+          dur: typeof e.dur == 'number' ? e.dur : undefined,
+        }
         if (e.playing) {
           this._paused = false
           this.fire('playing')
@@ -68,7 +87,12 @@ export class NativeAudio extends EventTarget {
         } else {
           this._paused = true
         }
+        this.dispatchEvent(new CustomEvent('sync', { detail: this.lastSync }))
       }
+      return
+    }
+    if (e.type == 'needNext') {
+      this.dispatchEvent(new CustomEvent('needNext', { detail: e }))
       return
     }
     if (e.type == 'advanced') {
@@ -236,12 +260,48 @@ export class NativeAudio extends EventTarget {
     }
   }
 
-  /** 预加载下一首（放完当前这首时原生层直接接上，不依赖页面在后台被限速的定时器） */
+  /** 切歌 / 换源 / 重试期间调用：暂停旧音频但保留原生队列、前台服务与唤醒锁，避免 Android 15/16 AudioHardening 拦截焦点 */
+  prepareSwitch() {
+    this._src = ''
+    this.error = null
+    this._dur = NaN
+    this.pos = 0
+    this.posAt = performance.now()
+    this._paused = true
+    this.buffering = true
+    this.rejectPlayWaiters()
+    this.loadId = ++this.seq
+    this.bridge.cmd('prepareSwitch')
+  }
+
+  /** 取消切歌过渡（用户主动暂停或全部音源失败放弃播放时释放唤醒锁与过渡态） */
+  cancelSwitch() {
+    this.buffering = false
+    this._paused = true
+    this.rejectPlayWaiters()
+    this.bridge.cmd('pause')
+  }
+
+  allocLoadId(): number { return ++this.seq }
+
+  /** 预加载下一首（兼容单首接口） */
   setNext(next: { url: string, id: string, meta: any } | null) {
     this.bridge.cmd('next', next ? { ...next, loadId: ++this.seq } : null)
   }
-  /** 通知栏 / 锁屏上显示的歌曲信息 */
-  setMeta(meta: { title: string, artist: string, album?: string, artwork?: string, liked?: boolean, lyricOn?: boolean }) {
+  /** 预加载后续多首（最多 3 首，稳定 loadId 复用原生缓冲队列） */
+  setNextQueue(items: NativeNextItem[]) {
+    this.bridge.cmd('nextQueue', { items })
+  }
+  /** 通知栏 / 锁屏 / vivo 原子随身听上显示的歌曲信息 */
+  setMeta(meta: { songId?: string, title: string, artist: string, album?: string, artwork?: string, liked?: boolean, lyricOn?: boolean, playMode?: string }) {
     this.bridge.cmd('meta', meta)
+  }
+  /** 同步播放模式给原生 MediaSession */
+  setMode(mode: string) {
+    this.bridge.cmd('mode', { mode })
+  }
+  /** 同步浏览列表快照给原生（当前队列 / 我喜欢 / 本地下载） */
+  setLists(lists: { queue?: any[], favorites?: any[], local?: any[] }) {
+    this.bridge.cmd('lists', lists)
   }
 }

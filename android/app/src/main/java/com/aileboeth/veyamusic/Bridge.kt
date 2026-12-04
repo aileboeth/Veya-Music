@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Looper
+import android.os.PowerManager
 import android.webkit.JavascriptInterface
 import android.widget.Toast
 import org.json.JSONArray
@@ -160,7 +161,19 @@ object Bridge {
     private fun dispatch(method: String, a: Any?): Any? {
         val args = a as? JSONObject ?: JSONObject()
         return when (method) {
-            "http" -> Net.request(args)
+            "http" -> {
+                val trackBg = !PlayerHub.visible && PlayerHub.isTransitioning()
+                val t0 = if (trackBg) System.currentTimeMillis() else 0L
+                val host = if (trackBg) runCatching { android.net.Uri.parse(args.optString("url")).host ?: "?" }.getOrDefault("?") else ""
+                try {
+                    val res = Net.request(args)
+                    if (trackBg) WebHost.nativeLog("Net", "bg http $host -> ${res.optInt("status")} (${System.currentTimeMillis() - t0}ms)")
+                    res
+                } catch (e: Throwable) {
+                    if (trackBg) WebHost.nativeLog("Net", "bg http $host ERR ${e.javaClass.simpleName} (${System.currentTimeMillis() - t0}ms)")
+                    throw e
+                }
+            }
             "httpCancel" -> { Net.cancel(args.optString("cancelId")); null }
             "net.proxy" -> {
                 Net.proxy = Net.ProxyConf(args.optString("mode", "system"), args.optString("host", "127.0.0.1"), args.optInt("port", 7890), args.optString("scope", "update"))
@@ -194,8 +207,38 @@ object Bridge {
             "update.install" -> { Updater.install(args.getString("path")); null }
             "sync.cert" -> JSONObject().put("pem", Net.fetchPinnedCert(args.getString("url"), args.getString("fp")))
             "ws.open" -> { WsHub.open(args.getString("id"), args.getString("url"), args.optString("pin", "")); null }
-            "log.text" -> synchronized(WebHost.logs) { WebHost.logs.joinToString("\n") }
+            "log.text" -> buildDiagnosticLog()
             else -> throw IllegalArgumentException("未知的方法: $method")
         }
+    }
+
+    private fun buildDiagnosticLog(): String {
+        val ctx = VeyaApp.instance
+        val pm = ctx.packageManager
+        val appVer = runCatching {
+            val pi = pm.getPackageInfo(ctx.packageName, 0)
+            val vc = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else 0L
+            "${pi.versionName} ($vc)"
+        }.getOrDefault("unknown")
+        val batteryIgnore = runCatching {
+            val p = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            p?.isIgnoringBatteryOptimizations(ctx.packageName)
+        }.getOrNull()
+        val vivoWidget = runCatching {
+            val pi = pm.getPackageInfo("com.vivo.musicwidgetmix", 0)
+            val vc = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else 0L
+            "${pi.versionName} ($vc)"
+        }.getOrDefault("not_installed")
+        val header = buildString {
+            appendLine("=== Veya Music Android 诊断日志 ===")
+            appendLine("App: $appVer | Pkg: ${ctx.packageName}")
+            appendLine("Device: ${Build.BRAND} ${Build.MODEL} (${Build.MANUFACTURER}) | SDK ${Build.VERSION.SDK_INT} (Android ${Build.VERSION.RELEASE})")
+            appendLine("IgnoringBatteryOpt: $batteryIgnore | VivoMusicWidget: $vivoWidget")
+            appendLine("Service: ${PlaybackService.diagSummary()}")
+            appendLine("Player: ${onMain { PlayerHub.diagSummary() }}")
+            appendLine("--- Events ---")
+        }
+        val body = synchronized(WebHost.logs) { WebHost.logs.joinToString("\n") }
+        return header + body
     }
 }

@@ -16,6 +16,11 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!-- Android 11+ 包可见性：让 vivo 原子随身听 / 控制中心可以发现并绑定媒体服务 -->
+    <queries>
+        <package android:name="com.vivo.musicwidgetmix" />
+    </queries>
+
     <application
         android:name=".VeyaApp"
         android:allowBackup="false"
@@ -45,7 +50,13 @@
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+            <!-- vivo OriginOS 原子随身听 / 控制中心自动发现与合作协议入口 -->
+            <intent-filter>
+                <action android:name="com.vivo.musicwidgetmix.support.service" />
             </intent-filter>
         </service>
 

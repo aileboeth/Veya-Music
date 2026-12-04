@@ -86,7 +86,9 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         current = this
+        WebHost.nativeLog("Activity", "onStart")
         if (!WebHost.isAttachedTo(this)) reattachWeb()
+        WebHost.keepAliveForPlayback()
         PlayerHub.visible = true
         PlayerHub.checkSleep()
         WebHost.emit("app", JSONObject().put("type", "visible").put("visible", true))
@@ -96,9 +98,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        val active = PlayerHub.isPlayingOrActive()
+        WebHost.nativeLog("Activity", "onStop (active=$active)")
         if (current === this && WebHost.isAttachedTo(this)) {
             PlayerHub.visible = false
             WebHost.emit("app", JSONObject().put("type", "visible").put("visible", false))
+        }
+        if (active) {
+            // Activity 退后台后部分机型会隐式暂停 WebView timers，导致后台切歌预加载卡死：立即恢复
+            VeyaApp.main.post { WebHost.keepAliveForPlayback() }
         }
         controller?.let { MediaController.releaseFuture(it) }
         controller = null
@@ -110,6 +118,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        WebHost.nativeLog("Activity", "onDestroy")
         pendingScan?.complete(null)
         pendingScan = null
         pendingPick?.complete(JSONArray())

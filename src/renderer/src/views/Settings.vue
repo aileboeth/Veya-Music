@@ -267,6 +267,22 @@ const setAutoContinueMode = (m: 'off' | RecMode) => {
   settings.autoContinueMode = m
   settings.autoContinue = m !== 'off'
 }
+
+// ---------- 安卓端诊断日志 ----------
+const exportDiagLog = async(mode: 'copy' | 'share') => {
+  try {
+    const text = await api<string>('app.diagLog')
+    if (!text) return void toast('暂无诊断日志')
+    if (mode == 'copy') {
+      await api('app.copy', text)
+      toast('诊断日志已复制到剪贴板', 'success')
+    } else {
+      await api('app.share', text)
+    }
+  } catch (err: any) {
+    toast(`导出失败：${err?.message ?? err}`, 'error')
+  }
+}
 </script>
 
 <template>
@@ -526,6 +542,13 @@ const setAutoContinueMode = (m: 'off' | RecMode) => {
       <div class="item">
         <div><b>自动检查更新</b><span>启动时和每隔几小时检查一次，有新版本自动在后台下载</span></div>
         <button class="switch" :class="{ on: settings.autoUpdate }" @click="settings.autoUpdate = !settings.autoUpdate" />
+      </div>
+      <div v-if="isAndroid" class="item">
+        <div><b>播放与系统适配诊断日志</b><span>记录后台切歌、预加载、渲染进程与系统媒体控件状态，排查断播或控制中心适配时可复制发给开发者</span></div>
+        <div class="row gap8">
+          <button class="btn small" @click="exportDiagLog('copy')">复制日志</button>
+          <button class="btn small" @click="exportDiagLog('share')">分享</button>
+        </div>
       </div>
       <button class="item about-row" @click="go('about')">
         <div><b>关于 Veya Music</b><span>作者、开源地址和协议、致谢、免责声明</span></div>

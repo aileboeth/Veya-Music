@@ -371,9 +371,9 @@ const checkPlayable = async(url: string, expectSec = 0) => {
   try {
     const res = await session.defaultSession.fetch(url, { headers: { Range: 'bytes=0-4095' }, signal: ctrl.signal })
     if (!res.ok) throw new Error(`链接打不开（${res.status}）`)
-    // 文件大小和歌曲时长差太多（每秒不到 5 KB，连最低音质都不够）= 只有试听片段
+    // 文件大小和歌曲时长差太多（每秒不到 4.5 KB，远低于最低音质完整曲目）= 只有试听片段
     const total = res.status == 206 ? Number(/\/(\d+)\s*$/.exec(res.headers.get('content-range') ?? '')?.[1]) : Number(res.headers.get('content-length'))
-    if (expectSec >= 60 && total > 0 && total < expectSec * 5000) throw new Error('只有试听片段，不是完整的歌')
+    if (expectSec >= 60 && total > 0 && total < expectSec * 4500) throw new Error('只有试听片段，不是完整的歌')
     const reader = res.body!.getReader()
     let head = Buffer.alloc(0)
     while (head.length < 12 || (head.length < 512 && head.every(x => x == 0))) {
@@ -421,8 +421,8 @@ const requestUrlBySong = async(song: any, preferred: string, errors: string[], o
   scripts.sort((a, b) => rank.get(a.id)![0] - rank.get(b.id)![0] || rank.get(a.id)![1] - rank.get(b.id)![1])
   // 汽水：音源脚本各自从不同的字段里取歌曲 ID，都给上
   const info = song.source == 'qs' ? { ...song, id: song.songmid, songId: song.songmid, typeUrl: {} } : { ...song, typeUrl: {} }
-  // 汽水有的音源只给 30 秒试听：按文件大小先挡掉，不用等播放器发现时长不对
-  const expectSec = song.source == 'qs' ? String(song.interval ?? '').split(':').reduce((n: number, p: string) => n * 60 + (parseInt(p) || 0), 0) : 0
+  // 各平台部分音源会只给 30/60 秒试听片段：按文件大小先挡掉，避免预加载后播到一半才触发换源
+  const expectSec = opts.onlyBad ? 0 : String(song.interval ?? '').split(':').reduce((n: number, p: string) => n * 60 + (parseInt(p) || 0), 0)
   for (const meta of scripts) {
     const key = `${meta.id}_${song.source}`
     for (const quality of pickQualitys(song, preferred, meta.sources?.[song.source]?.qualitys)) {

@@ -1,10 +1,17 @@
 package com.aileboeth.veyamusic
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.HeartRating
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -17,15 +24,29 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import okhttp3.Call
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /**
  * 唯一的 ExoPlayer。页面（NativeAudio）通过 Bridge.player(op, json) 控制它，状态用 "player" 事件告诉页面。
- * 页面预加载了下一首时放进播放列表第二项，放完自动接上（事件 advanced），不用等后台被限速的页面。
- * 整首歌词也交给这里：悬浮歌词和锁屏歌词在后台自己跟着走。
+ * 支持原生预加载多首（最多 3 首）放进播放列表，放完自动接上（事件 advanced），并内置过渡期唤醒锁和
+ * 缺歌主动催促机制，避免切后台 / 熄屏后 WebView 被节流导致断播。
+ * 同时向系统 MediaSession 推送完整的封面、收藏状态、整首 LRC 和播放列表快照（适配 vivo 原子随身听 / 车机）。
  */
 @OptIn(UnstableApi::class)
 object PlayerHub {
     data class Line(val t: Double, val d: Double, val text: String, val trans: String, val words: List<Triple<Double, Double, String>>?)
+    data class BrowseTrack(val mediaId: String, val songId: String, val title: String, val artist: String, val album: String, val artwork: String)
+
+    // vivo 原子随身听 & 车机协议字段（注意：meida / meidia 为 vivo 原生拼写，必须原样保留）
+    const val VIVO_KEY_SUPPORT_EVENT = "vivomusicmix.media.metadata.support_event"
+    const val VIVO_KEY_EXTRA_ACTION = "vivomusicmix.meida.extra.key.action"
+    const val VIVO_EVENT_LRC_CHANGE = "vivomusicmix.extra.lrc_change"
+    const val VIVO_KEY_MEDIA_ID = "vivomusicmix.extra.key.meidia_id"
+    const val VIVO_KEY_LYRIC = "vivomusicmix.extra.key.lyric"
+    const val VIVO_KEY_LOOP_MODE = "vivomusicmix.media.metadata.LOOP_MODE"
+    const val UCAR_KEY_LYRICS_WHOLE = "ucar.media.metadata.LYRICS_WHOLE"
+    const val UCAR_KEY_LYRICS_STATUS = "ucar.media.metadata.LYRICS_STATUS"
+    const val VIVO_SUPPORT_MASK = 4095L
 
     private var exo: ExoPlayer? = null
     val player: ExoPlayer get() = exo ?: create()
@@ -33,16 +54,35 @@ object PlayerHub {
     private var loadId = 0L
     private var meta = JSONObject()
     private var nextMeta = JSONObject()
+    private val pendingMeta = LinkedHashMap<Long, JSONObject>()
     var lines: List<Line> = emptyList()
         private set
     var lineIndex = -1
         private set
+    private var wholeLrc = ""
     /** 锁屏 / 通知栏 / 车载蓝牙显示歌词（把当前这句放在「歌手」一栏） */
     private var lockLyric = false
+    /** 播放模式：order / loop / shuffle / single（与页面 settings.playMode 同步） */
+    @Volatile var playMode: String = "order"
+        private set
     private var sleepAt = 0L
     private var sleepAfterSong = false
     private var pauseAtEnd = false
     var visible = true
+
+    // 后台预加载看门狗、过渡期保活与唤醒锁（切歌 / 换源 / 重试期间禁止掉出前台服务，防止 Android 15/16 AudioHardening 拦截重新申请音频焦点）
+    private var trackStartedAt = 0L
+    private var lastNeedNextAt = 0L
+    @Volatile private var transitioning = false
+    private var transitionWake: PowerManager.WakeLock? = null
+    private var transitionWifi: WifiManager.WifiLock? = null
+    private val releaseTransitionTask = Runnable { releaseTransitionLock("timeout") }
+    private val endTransitionTask = Runnable { endTransition("timeout", releaseLock = true) }
+
+    // 浏览树列表快照（供 vivo 原子随身听 / 车机列表订阅使用）
+    @Volatile private var queueTracks: List<BrowseTrack> = emptyList()
+    @Volatile private var favoriteTracks: List<BrowseTrack> = emptyList()
+    @Volatile private var localTracks: List<BrowseTrack> = emptyList()
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -50,6 +90,10 @@ object PlayerHub {
             if (sleepAt > 0L && System.currentTimeMillis() >= sleepAt) onSleepExpired()
             emit("pos")
             updateLine()
+            checkNeedNext(p)
+            if (wholeLrc.isNotEmpty()) {
+                PlaybackService.instance?.pushVivoLyricExtras(currentSongId(), wholeLrc, force = false)
+            }
             val fast = visible || LyricOverlay.isShown() || lockLyric
             if (p.isPlaying) VeyaApp.main.postDelayed(this, if (fast) 250 else 1000)
         }
@@ -74,6 +118,105 @@ object PlayerHub {
 
     fun refreshNetwork() {}
 
+    /** 切歌 / 预加载过渡期短暂持锁，避免 STATE_ENDED 或后台切歌瞬间 CPU/Wi-Fi 休眠导致 JS 拉不到下一首 */
+    fun acquireTransitionLock(timeoutMs: Long = 35_000L, reason: String = "transition") {
+        val run = {
+            try {
+                val ctx = VeyaApp.instance
+                if (transitionWake == null) {
+                    val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    transitionWake = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "veya:transition")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                transitionWake?.acquire(timeoutMs)
+            } catch (_: Exception) {}
+            try {
+                val ctx = VeyaApp.instance
+                if (transitionWifi == null) {
+                    val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    transitionWifi = wm?.createWifiLock(mode, "veya:transitionWifi")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (transitionWifi?.isHeld == false) transitionWifi?.acquire()
+            } catch (_: Exception) {}
+            VeyaApp.main.removeCallbacks(releaseTransitionTask)
+            VeyaApp.main.postDelayed(releaseTransitionTask, timeoutMs)
+            WebHost.nativeLog("WakeLock", "acquire ($reason, ${timeoutMs}ms)")
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) run() else VeyaApp.main.post(run)
+    }
+
+    fun isTransitioning(): Boolean = transitioning
+    fun hasMediaItem(): Boolean = (exo?.mediaItemCount ?: 0) > 0
+    fun mediaItemCount(): Int = exo?.mediaItemCount ?: 0
+
+    fun beginTransition(timeoutMs: Long = 90_000L, reason: String = "switch") {
+        val run = {
+            transitioning = true
+            VeyaApp.main.removeCallbacks(endTransitionTask)
+            VeyaApp.main.postDelayed(endTransitionTask, timeoutMs)
+            acquireTransitionLock(timeoutMs, reason)
+            WebHost.keepAliveForPlayback()
+            WebHost.nativeLog("PlayerHub", "beginTransition ($reason, ${timeoutMs}ms)")
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) run() else VeyaApp.main.post(run)
+    }
+
+    fun endTransition(reason: String = "done", releaseLock: Boolean = true) {
+        val run = {
+            VeyaApp.main.removeCallbacks(endTransitionTask)
+            val was = transitioning
+            transitioning = false
+            if (was) WebHost.nativeLog("PlayerHub", "endTransition ($reason)")
+            if (releaseLock) releaseTransitionLock(reason)
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) run() else VeyaApp.main.post(run)
+    }
+
+    fun releaseTransitionLock(reason: String = "done") {
+        val run = {
+            VeyaApp.main.removeCallbacks(releaseTransitionTask)
+            val held = transitionWake?.isHeld == true || transitionWifi?.isHeld == true
+            try { if (transitionWake?.isHeld == true) transitionWake?.release() } catch (_: Exception) {}
+            try { if (transitionWifi?.isHeld == true) transitionWifi?.release() } catch (_: Exception) {}
+            if (held) WebHost.nativeLog("WakeLock", "release ($reason)")
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) run() else VeyaApp.main.post(run)
+    }
+
+    private fun checkNeedNext(p: ExoPlayer) {
+        if (!p.isPlaying || pauseAtEnd || playMode == "single") return
+        val ahead = (p.mediaItemCount - 1 - p.currentMediaItemIndex).coerceAtLeast(0)
+        if (ahead >= 2) return
+        val now = SystemClock.elapsedRealtime()
+        val sinceStart = now - trackStartedAt
+        val dur = p.duration
+        val remaining = if (dur != C.TIME_UNSET && dur > 0) dur - p.currentPosition else Long.MAX_VALUE
+        if (ahead == 0) {
+            val urgent = remaining in 1..25_000L && now - lastNeedNextAt >= 8_000L
+            val regular = sinceStart >= 5_000L && now - lastNeedNextAt >= 20_000L
+            if (!urgent && !regular) return
+            lastNeedNextAt = now
+            acquireTransitionLock(25_000L, if (urgent) "needNext_urgent" else "needNext_empty")
+            WebHost.keepAliveForPlayback()
+            WebHost.nativeLog("PlayerHub", "needNext ahead=0 rem=${if (remaining == Long.MAX_VALUE) -1 else remaining / 1000}s urgent=$urgent")
+            emit("needNext") {
+                put("ahead", 0)
+                put("urgent", urgent)
+            }
+        } else if (ahead == 1 && sinceStart >= 15_000L && now - lastNeedNextAt >= 45_000L) {
+            lastNeedNextAt = now
+            WebHost.keepAliveForPlayback()
+            emit("needNext") {
+                put("ahead", 1)
+                put("urgent", false)
+            }
+        }
+    }
+
     private fun emit(type: String, extra: (JSONObject.() -> Unit)? = null) {
         val p = exo ?: return
         val o = JSONObject().put("type", type).put("loadId", loadId).put("pos", p.currentPosition / 1000.0)
@@ -85,7 +228,9 @@ object PlayerHub {
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            WebHost.nativeLog("PlayerHub", "isPlaying=$isPlaying state=${exo?.playbackState} trans=$transitioning")
             if (isPlaying) {
+                if (transitioning) endTransition("playing", releaseLock = true)
                 emit("playing") { put("value", true) }
             }
             VeyaApp.main.removeCallbacks(ticker)
@@ -95,11 +240,23 @@ object PlayerHub {
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             val p = exo ?: return
+            WebHost.nativeLog("PlayerHub", "playWhenReady=$playWhenReady reason=$reason state=${p.playbackState} trans=$transitioning")
             if (!playWhenReady) {
                 // 真实暂停意图（含缓冲期间通知栏/耳机按暂停，此时 onIsPlayingChanged 不会触发）
+                // 切歌 / 换源过渡期由 prepareSwitch 主动暂停旧音频，不能释放唤醒锁
+                if (!transitioning) {
+                    releaseTransitionLock("paused")
+                    WebHost.releasePlaybackKeepAlive()
+                }
                 emit("playing") { put("value", false) }
             } else if (p.playbackState == Player.STATE_BUFFERING) {
                 emit("buffering") { put("value", true); put("playWhenReady", true) }
+            }
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                WebHost.nativeLog("PlayerHub", "suppression=$playbackSuppressionReason playWhenReady=${exo?.playWhenReady}")
             }
         }
 
@@ -116,6 +273,8 @@ object PlayerHub {
                         finishSleep()
                         return
                     }
+                    WebHost.nativeLog("PlayerHub", "STATE_ENDED loadId=$loadId song=${meta.optString("title")} count=${p.mediaItemCount}")
+                    beginTransition(60_000L, "ended")
                     emit("ended")
                 }
             }
@@ -128,6 +287,8 @@ object PlayerHub {
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "音频格式不支持"
                 else -> error.errorCodeName
             }
+            WebHost.nativeLog("PlayerHub", "onPlayerError code=${error.errorCodeName} msg=$msg loadId=$loadId")
+            beginTransition(60_000L, "error")
             emit("error") { put("message", msg) }
         }
 
@@ -140,49 +301,104 @@ object PlayerHub {
             // 预加载的下一首开始了
             val id = mediaItem.localConfiguration?.tag as? Long ?: return
             loadId = id
-            meta = nextMeta
-            nextMeta = JSONObject()
+            meta = pendingMeta.remove(id) ?: nextMeta
+            nextMeta = pendingMeta.values.firstOrNull() ?: JSONObject()
             lines = emptyList()
+            wholeLrc = ""
             lineIndex = -1
+            trackStartedAt = SystemClock.elapsedRealtime()
+            lastNeedNextAt = 0L
             LyricOverlay.setLine(null, null)
             LyricOverlay.setTitle(trackTitle(meta))
             loadArtwork(meta)
-            emit("advanced") { put("url", mediaItem.localConfiguration?.uri?.toString()) }
+            val pNow = exo
+            val ahead = if (pNow != null) (pNow.mediaItemCount - 1 - pNow.currentMediaItemIndex).coerceAtLeast(0) else 0
+            acquireTransitionLock(35_000L, "advanced")
+            WebHost.keepAliveForPlayback()
+            WebHost.nativeLog("PlayerHub", "advanced loadId=$id songId=${meta.optString("songId")} title=${meta.optString("title")} ahead=$ahead")
+            emit("advanced") {
+                put("url", mediaItem.localConfiguration?.uri?.toString())
+                put("songId", meta.optString("songId"))
+                put("ahead", ahead)
+            }
             VeyaApp.main.post {
                 val p = exo ?: return@post
                 if (p.currentMediaItemIndex > 0) p.removeMediaItems(0, p.currentMediaItemIndex)
                 updateCurrentMeta()
                 PlaybackService.instance?.refreshNotification()
+                PlaybackService.instance?.onTrackChanged(currentSongId())
             }
         }
     }
 
-    private fun metadata(m: JSONObject, lyric: String? = null): MediaMetadata {
-        val second = if (!lyric.isNullOrBlank()) lyric else m.optString("artist")
+    fun currentSongId(): String = meta.optString("songId").ifBlank { if (loadId > 0L) "veya-$loadId" else "" }
+
+    fun loopModeInt(): Int = when (playMode) {
+        "loop" -> 1
+        "single" -> 2
+        "shuffle" -> 3
+        else -> 0
+    }
+
+    fun setPlayModeFromSystem(mode: String) {
+        if (mode == playMode) return
+        playMode = mode
+        updateCurrentMeta()
+        PlaybackService.instance?.notifyModeChanged()
+    }
+
+    private fun normalizeArtUrl(raw: String?): String? {
+        val u = raw?.trim() ?: return null
+        return if (u.startsWith("http://") || u.startsWith("https://")) u else null
+    }
+
+    private fun metadata(m: JSONObject, lyric: String? = null, includeWholeLrc: Boolean = false): MediaMetadata {
+        val title = m.optString("title")
+        val artist = m.optString("artist")
+        val second = if (!lyric.isNullOrBlank()) lyric else artist
+        val liked = m.optBoolean("liked")
+        val trackId = m.optString("songId").ifBlank { if (loadId > 0L) "veya-$loadId" else "veya-0" }
+
+        val extras = Bundle().apply {
+            // 无条件发布完整能力位（播控 + 歌词 + 进度 + 收藏 + 循环模式 + 当前/喜欢/本地三个列表）
+            putLong(VIVO_KEY_SUPPORT_EVENT, VIVO_SUPPORT_MASK)
+            putString(VIVO_KEY_MEDIA_ID, trackId)
+            putInt(VIVO_KEY_LOOP_MODE, loopModeInt())
+            if (includeWholeLrc && wholeLrc.isNotEmpty()) {
+                putString(UCAR_KEY_LYRICS_WHOLE, wholeLrc)
+                putLong(UCAR_KEY_LYRICS_STATUS, 0L)
+                putString(VIVO_KEY_LYRIC, wholeLrc)
+            }
+        }
+
         val b = MediaMetadata.Builder()
-            .setTitle(m.optString("title"))
+            .setTitle(title)
             .setArtist(second)
             .setAlbumTitle(m.optString("album"))
-            .setAlbumArtist(m.optString("artist"))
+            .setAlbumArtist(artist)
             // 系统卡片读的是「显示标题 / 显示副标题」这一组：只填标题时，副标题（歌手）会变成空的
-            .setDisplayTitle(m.optString("title"))
+            .setDisplayTitle(title)
             .setSubtitle(second)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-        val art = m.optString("artwork").takeIf { it.startsWith("http") }
+            // 同时设置 overallRating（映射到 framework RATING，vivo 原子随身听读它）与 userRating
+            .setOverallRating(HeartRating(liked))
+            .setUserRating(HeartRating(liked))
+            .setExtras(extras)
+        val art = normalizeArtUrl(m.optString("artwork"))
         if (art != null) {
-            // 封面自己下载好再交给系统：Media3 自带的下载不走应用的代理设置，
-            // 拿不到封面时 vivo 等系统会把通知显示成普通通知，锁屏也不出播放器
+            // 始终保留 artworkUri（供原子随身听 / 车机读取 DISPLAY_ICON_URI / ART_URI），
+            // 同时在封面下载完后附加 artworkData（走应用代理，通知栏和锁屏不丢封面）
+            b.setArtworkUri(Uri.parse(art))
             val data = Artwork.get(art)
             if (data != null) b.setArtworkData(data, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            else b.setArtworkUri(Uri.parse(art))
         }
         return b.build()
     }
 
     /** 封面缓存：最近几首的封面（缩到 512 像素以内的 JPEG） */
     private object Artwork {
-        private val cache = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 6
+        private val cache = object : LinkedHashMap<String, ByteArray>(12, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 10
         }
         private val loading = HashSet<String>()
 
@@ -228,34 +444,34 @@ object PlayerHub {
         }
     }
 
-    /** 当前歌曲 / 预加载的下一首的封面：下载好后更新通知和锁屏 */
+    /** 当前歌曲 / 预加载的后续歌曲封面：下载好后更新通知和锁屏 */
     private fun loadArtwork(m: JSONObject) {
-        val art = m.optString("artwork").takeIf { it.startsWith("http") } ?: return
+        val art = normalizeArtUrl(m.optString("artwork")) ?: return
         Artwork.load(art) {
-            if (meta.optString("artwork") == art) {
+            if (normalizeArtUrl(meta.optString("artwork")) == art) {
                 updateCurrentMeta()
                 PlaybackService.instance?.refreshNotification()
             }
-            if (nextMeta.optString("artwork") == art) {
-                val p = exo
-                if (p != null) {
-                    val nextIdx = p.currentMediaItemIndex + 1
-                    if (nextIdx < p.mediaItemCount) {
-                        val nextItem = p.getMediaItemAt(nextIdx)
-                        try {
-                            p.replaceMediaItem(nextIdx, nextItem.buildUpon().setMediaMetadata(metadata(nextMeta)).build())
-                        } catch (_: Exception) {}
-                    }
+            val p = exo ?: return@load
+            val cur = p.currentMediaItemIndex
+            for (i in (cur + 1) until p.mediaItemCount) {
+                val it = p.getMediaItemAt(i)
+                val id = it.localConfiguration?.tag as? Long ?: continue
+                val pm = pendingMeta[id] ?: continue
+                if (normalizeArtUrl(pm.optString("artwork")) == art) {
+                    try {
+                        p.replaceMediaItem(i, it.buildUpon().setMediaMetadata(metadata(pm)).build())
+                    } catch (_: Exception) {}
                 }
             }
         }
     }
 
-    private fun item(url: String, id: Long, m: JSONObject) = MediaItem.Builder()
+    private fun item(url: String, id: Long, m: JSONObject, includeWholeLrc: Boolean = false) = MediaItem.Builder()
         .setUri(url)
-        .setMediaId("veya-$id")
+        .setMediaId(m.optString("songId").ifBlank { "veya-$id" })
         .setTag(id)
-        .setMediaMetadata(metadata(m))
+        .setMediaMetadata(metadata(m, includeWholeLrc = includeWholeLrc))
         .build()
 
     private fun updateCurrentMeta() {
@@ -263,18 +479,35 @@ object PlayerHub {
         val cur = p.currentMediaItem ?: return
         val lyric = if (lockLyric) lines.getOrNull(lineIndex)?.text else null
         try {
-            p.replaceMediaItem(p.currentMediaItemIndex, cur.buildUpon().setMediaMetadata(metadata(meta, lyric)).build())
+            p.replaceMediaItem(p.currentMediaItemIndex, cur.buildUpon().setMediaMetadata(metadata(meta, lyric, includeWholeLrc = true)).build())
         } catch (_: Exception) {}
     }
 
-    /** 通知要显示的内容（VeyaNotification 用） */
+    private fun buildWholeLrc(src: List<Line>): String {
+        if (src.isEmpty()) return ""
+        val sb = StringBuilder(src.size * 32)
+        val sorted = src.sortedBy { it.t }
+        for (l in sorted) {
+            val text = l.text.trim()
+            if (text.isEmpty()) continue
+            val ms = (l.t.coerceAtLeast(0.0) * 1000.0).toLong()
+            val min = ms / 60_000
+            val sec = (ms % 60_000) / 1000
+            val cs = (ms % 1000) / 10
+            sb.append(String.format(Locale.US, "[%02d:%02d.%02d]%s\n", min, sec, cs, text))
+            if (sb.length >= 110_000) break
+        }
+        return sb.toString().trimEnd()
+    }
+
+    /** 通知要显示的内容（PlaybackService 用） */
     data class NotifyInfo(
         val title: String, val artist: String, val album: String, val lyric: String?,
         val liked: Boolean, val lyricOn: Boolean, val artUrl: String?, val artBytes: ByteArray?,
     )
 
     fun notifyInfo(): NotifyInfo {
-        val art = meta.optString("artwork").takeIf { it.startsWith("http") }
+        val art = normalizeArtUrl(meta.optString("artwork"))
         return NotifyInfo(
             title = meta.optString("title"),
             artist = meta.optString("artist"),
@@ -299,12 +532,28 @@ object PlayerHub {
 
     fun positionSec(): Double = (exo?.currentPosition ?: 0L) / 1000.0
     fun isPlaying() = exo?.isPlaying == true
+    fun isPlayingOrActive(): Boolean {
+        if (transitioning) return true
+        val p = exo ?: return false
+        return p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING)
+    }
+
+    fun queueBrowseItems(): List<BrowseTrack> = queueTracks
+    fun favoriteBrowseItems(): List<BrowseTrack> = favoriteTracks
+    fun localBrowseItems(): List<BrowseTrack> = localTracks
+
+    fun diagSummary(): String {
+        val p = exo ?: return "exo=null trans=$transitioning"
+        val ahead = (p.mediaItemCount - 1 - p.currentMediaItemIndex).coerceAtLeast(0)
+        return "state=${p.playbackState} playWhenReady=${p.playWhenReady} isPlaying=${p.isPlaying} trans=$transitioning items=${p.mediaItemCount} idx=${p.currentMediaItemIndex} ahead=$ahead loadId=$loadId mode=$playMode lrcLen=${wholeLrc.length} song=${meta.optString("title")}"
+    }
 
     private fun clearLines(updateMeta: Boolean = true) {
         lines = emptyList()
+        wholeLrc = ""
         lineIndex = -1
         LyricOverlay.setLine(null, null)
-        if (updateMeta && lockLyric) updateCurrentMeta()
+        if (updateMeta) updateCurrentMeta()
     }
 
     private fun updateLine() {
@@ -323,38 +572,126 @@ object PlayerHub {
         if (lockLyric) updateCurrentMeta()
     }
 
+    private fun applyNextQueue(p: ExoPlayer, items: List<Triple<String, Long, JSONObject>>) {
+        val cur = p.currentMediaItemIndex
+        if (p.mediaItemCount == 0 || pauseAtEnd || items.isEmpty()) {
+            if (p.mediaItemCount > cur + 1) p.removeMediaItems(cur + 1, p.mediaItemCount)
+            pendingMeta.clear()
+            nextMeta = JSONObject()
+            return
+        }
+        val capped = items.take(3)
+        // 复用已经在 ExoPlayer 里且 loadId + url 相同的预加载前缀，不打断正在缓冲的下一首
+        var keep = 0
+        while (keep < capped.size && cur + 1 + keep < p.mediaItemCount) {
+            val existing = p.getMediaItemAt(cur + 1 + keep)
+            val exId = existing.localConfiguration?.tag as? Long
+            val exUrl = existing.localConfiguration?.uri?.toString()
+            if (exId == capped[keep].second && exUrl == capped[keep].first) {
+                keep++
+            } else {
+                break
+            }
+        }
+        if (p.mediaItemCount > cur + 1 + keep) {
+            p.removeMediaItems(cur + 1 + keep, p.mediaItemCount)
+        }
+        pendingMeta.clear()
+        for (i in capped.indices) {
+            val (url, id, m) = capped[i]
+            pendingMeta[id] = m
+            loadArtwork(m)
+            if (i >= keep) {
+                p.addMediaItem(item(url, id, m))
+            }
+        }
+        nextMeta = capped.first().third
+        val ids = capped.joinToString(",") { "${it.second}:${it.third.optString("title")}" }
+        WebHost.nativeLog("PlayerHub", "nextQueue keep=$keep total=${capped.size} [$ids]")
+        if (!transitioning && p.isPlaying && capped.size >= 2) releaseTransitionLock("nextQueue_ready")
+    }
+
+    private fun parseBrowseTracks(arr: JSONArray?, prefix: String): List<BrowseTrack> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val limit = minOf(arr.length(), 200)
+        val out = ArrayList<BrowseTrack>(limit)
+        for (i in 0 until limit) {
+            val o = arr.optJSONObject(i) ?: continue
+            val songId = o.optString("id")
+            if (songId.isEmpty()) continue
+            val mediaId = if (prefix == "q") "veya:q:$i:$songId" else "veya:$prefix:$songId"
+            out.add(
+                BrowseTrack(
+                    mediaId = mediaId,
+                    songId = songId,
+                    title = o.optString("title"),
+                    artist = o.optString("artist"),
+                    album = o.optString("album"),
+                    artwork = normalizeArtUrl(o.optString("artwork")) ?: "",
+                ),
+            )
+        }
+        return out
+    }
+
     fun command(op: String, json: String?) {
         if (op == "sync") {
             val p = exo ?: return
             if (p.mediaItemCount > 0 && loadId > 0L) {
+                val ahead = (p.mediaItemCount - 1 - p.currentMediaItemIndex).coerceAtLeast(0)
                 emit("sync") {
                     put("playing", p.playWhenReady && p.playbackState != Player.STATE_ENDED && p.playbackState != Player.STATE_IDLE)
                     put("buffering", p.playbackState == Player.STATE_BUFFERING)
                     put("url", p.currentMediaItem?.localConfiguration?.uri?.toString() ?: "")
+                    put("songId", meta.optString("songId"))
+                    put("ahead", ahead)
                 }
             }
             return
         }
-        val a = json?.takeIf { it.startsWith("{") }?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val trimmed = json?.trim()
+        val a = trimmed?.takeIf { it.startsWith("{") }?.let { runCatching { JSONObject(it) }.getOrNull() }
         val p = player
         when (op) {
+            "prepareSwitch" -> {
+                // 切歌 / 换源 / 重试期间保留当前媒体条目与前台服务、唤醒锁，绝不调用 clearMediaItems()，
+                // 避免 Media3 触发 removeNotification()->stopForeground(true) 后被 Android 15/16 AudioHardening 拦截焦点
+                beginTransition(90_000L, "prepareSwitch")
+                pendingMeta.clear()
+                nextMeta = JSONObject()
+                val cur = p.currentMediaItemIndex
+                if (p.mediaItemCount > cur + 1) p.removeMediaItems(cur + 1, p.mediaItemCount)
+                if (p.playWhenReady) p.pause()
+            }
             "load" -> {
                 a ?: return
                 p.playWhenReady = false
                 loadId = a.optLong("loadId")
                 lineIndex = -1
-                p.setMediaItem(item(a.getString("url"), loadId, meta))
+                pendingMeta.clear()
+                nextMeta = JSONObject()
+                trackStartedAt = SystemClock.elapsedRealtime()
+                lastNeedNextAt = 0L
+                if (transitioning) acquireTransitionLock(45_000L, "load")
+                WebHost.nativeLog("PlayerHub", "load loadId=$loadId song=${meta.optString("title")} trans=$transitioning")
+                p.setMediaItem(item(a.getString("url"), loadId, meta, includeWholeLrc = true))
                 p.prepare()
+                PlaybackService.instance?.onTrackChanged(currentSongId())
             }
             "play" -> {
                 checkSleep()
                 if (p.mediaItemCount == 0) return
+                PlaybackService.ensure()
                 if (p.playbackState == Player.STATE_IDLE) p.prepare()
                 if (p.playbackState == Player.STATE_ENDED) p.seekTo(0)
+                WebHost.nativeLog("PlayerHub", "play loadId=$loadId state=${p.playbackState} items=${p.mediaItemCount} trans=$transitioning")
                 p.play()
-                PlaybackService.ensure()
             }
-            "pause" -> p.pause()
+            "pause" -> {
+                endTransition("pause_cmd", releaseLock = true)
+                p.pause()
+                WebHost.releasePlaybackKeepAlive()
+            }
             "seek" -> {
                 p.seekTo(((a?.optDouble("pos") ?: 0.0) * 1000).toLong())
                 lineIndex = -1
@@ -362,39 +699,98 @@ object PlayerHub {
             }
             "volume" -> p.volume = (a?.optDouble("value", 1.0) ?: 1.0).toFloat()
             "stop" -> {
+                endTransition("stop_cmd", releaseLock = true)
                 pauseAtEnd = false
+                pendingMeta.clear()
+                nextMeta = JSONObject()
                 p.stop()
                 p.clearMediaItems()
                 clearLines(updateMeta = false)
+                WebHost.releasePlaybackKeepAlive()
             }
             "next" -> {
-                val cur = p.currentMediaItemIndex
-                if (p.mediaItemCount > cur + 1) p.removeMediaItems(cur + 1, p.mediaItemCount)
-                if (a != null && p.mediaItemCount > 0 && !pauseAtEnd) {
-                    nextMeta = a.optJSONObject("meta") ?: JSONObject()
-                    p.addMediaItem(item(a.getString("url"), a.optLong("loadId"), nextMeta))
-                    loadArtwork(nextMeta)
+                if (a != null && a.has("url")) {
+                    val m = a.optJSONObject("meta") ?: JSONObject()
+                    applyNextQueue(p, listOf(Triple(a.getString("url"), a.optLong("loadId"), m)))
+                } else {
+                    applyNextQueue(p, emptyList())
                 }
             }
+            "nextQueue" -> {
+                val arr = a?.optJSONArray("items")
+                    ?: trimmed?.takeIf { it.startsWith("[") }?.let { runCatching { JSONArray(it) }.getOrNull() }
+                val list = ArrayList<Triple<String, Long, JSONObject>>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val url = o.optString("url")
+                        val id = o.optLong("loadId")
+                        if (url.isNotEmpty() && id > 0L) {
+                            list.add(Triple(url, id, o.optJSONObject("meta") ?: JSONObject()))
+                        }
+                    }
+                }
+                applyNextQueue(p, list)
+            }
             "meta" -> {
+                val prevMode = playMode
                 meta = a ?: JSONObject()
+                val mMode = meta.optString("playMode")
+                if (mMode.isNotEmpty()) playMode = mMode
                 updateCurrentMeta()
                 loadArtwork(meta)
                 // 「喜欢」/ 桌面歌词状态变了时歌曲信息不变，播放器不会重画通知
                 PlaybackService.instance?.refreshNotification()
+                if (playMode != prevMode) PlaybackService.instance?.notifyModeChanged()
                 LyricOverlay.setTitle(trackTitle(meta))
+            }
+            "mode" -> {
+                val m = a?.optString("mode") ?: return
+                if (m.isNotEmpty() && m != playMode) {
+                    playMode = m
+                    updateCurrentMeta()
+                    PlaybackService.instance?.notifyModeChanged()
+                }
             }
             "lines" -> {
                 val arr = a?.optJSONArray("lines")
-                    ?: json?.takeIf { it.startsWith("[") }?.let { runCatching { JSONArray(it) }.getOrNull() }
+                    ?: trimmed?.takeIf { it.startsWith("[") }?.let { runCatching { JSONArray(it) }.getOrNull() }
                 lines = if (arr == null || arr.length() == 0) emptyList() else (0 until arr.length()).map { i ->
                     val l = arr.getJSONObject(i)
                     val w = l.optJSONArray("w")
                     Line(l.optDouble("t"), l.optDouble("d", 3.0), l.optString("x"), l.optString("r"),
                         w?.let { (0 until it.length()).map { j -> it.getJSONArray(j).let { x -> Triple(x.optDouble(0), x.optDouble(1), x.optString(2)) } } })
                 }
+                wholeLrc = buildWholeLrc(lines)
                 lineIndex = -1
-                if (lines.isEmpty()) clearLines() else updateLine()
+                if (lines.isEmpty()) {
+                    clearLines()
+                } else {
+                    updateLine()
+                    updateCurrentMeta()
+                    if (wholeLrc.isNotEmpty()) {
+                        PlaybackService.instance?.pushVivoLyricExtras(currentSongId(), wholeLrc, force = true)
+                    }
+                }
+            }
+            "lists" -> {
+                a ?: return
+                val updated = ArrayList<String>(3)
+                if (a.has("queue")) {
+                    queueTracks = parseBrowseTracks(a.optJSONArray("queue"), "q")
+                    updated.add(PlaybackService.VIVO_LIST_CURRENT)
+                }
+                if (a.has("favorites")) {
+                    favoriteTracks = parseBrowseTracks(a.optJSONArray("favorites"), "fav")
+                    updated.add(PlaybackService.VIVO_LIST_FAVORITE)
+                }
+                if (a.has("local")) {
+                    localTracks = parseBrowseTracks(a.optJSONArray("local"), "dl")
+                    updated.add(PlaybackService.VIVO_LIST_LOCAL)
+                }
+                if (updated.isNotEmpty()) {
+                    PlaybackService.instance?.notifyVivoListsChanged(updated)
+                }
             }
             "lockLyric" -> {
                 lockLyric = a?.optBoolean("on") == true
@@ -420,9 +816,11 @@ object PlayerHub {
         val p = exo
         if (sleepAfterSong && p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING))) {
             pauseAtEnd = true
-            // 立刻移除预加载的下一首，避免播完当前这首时自动切入下一首
+            // 立刻移除预加载的后续歌曲，避免播完当前这首时自动切入下一首
             val cur = p.currentMediaItemIndex
             if (p.mediaItemCount > cur + 1) p.removeMediaItems(cur + 1, p.mediaItemCount)
+            pendingMeta.clear()
+            nextMeta = JSONObject()
             WebHost.emit("sleep", JSONObject().put("type", "sleepWaiting").put("waiting", true))
         } else {
             finishSleep()
@@ -433,6 +831,7 @@ object PlayerHub {
         pauseAtEnd = false
         sleepAt = 0L
         VeyaApp.main.removeCallbacks(sleepTask)
+        endTransition("sleep_done", releaseLock = true)
         exo?.pause()
         WebHost.emit("sleep", JSONObject().put("done", true))
     }

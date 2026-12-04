@@ -145,6 +145,7 @@ const api: Record<string, (...args: any[]) => any> = {
   'app.copy': (text: string) => call('app.copy', { text: String(text ?? '') }),
   'app.scanQr': () => call<string | null>('qr.scan'),
   'app.share': (text: string) => call('app.share', { text }),
+  'app.diagLog': () => call<string>('log.text'),
 
   'update.state': updater.getState,
   'update.check': () => updater.check(true),
@@ -281,8 +282,8 @@ onNative('sleep', (e: any) => {
 // 锁屏 / 通知栏 / 车载蓝牙显示歌词
 const applyLockLyric = () => N.player('lockLyric', JSON.stringify({ on: !!settings().lockLyric }))
 applyLockLyric()
-// 通知栏 / 锁屏 / 耳机按键 → 播放器
-onNative('media', (e: any) => { if (e?.action) emit('player:command', e.action) })
+// 通知栏 / 锁屏 / 耳机按键 / vivo 原子随身听 → 播放器
+onNative('media', (e: any) => { if (e?.action) emit('player:command', e.action, e) })
 // 应用切到后台 / 回到前台：停掉页面动画省电
 // 同步只在前台进行；后台放歌时保留实时通道（电脑上才能接力这台正在放的歌）
 let appVisible = true
