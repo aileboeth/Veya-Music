@@ -3,7 +3,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { formatTime, qualityName, QUALITYS, sourceName, thumb } from '../api'
 import { isLoved, toggleLove } from '../lists'
-import { dislikeCurrent, getTime, modeNames, next, player, playModes, prev, seek, setMode, setQuality, startRadio, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
+import { dislikeCurrent, getTime, isDislikeable, modeNames, next, player, playModes, prev, seek, setMode, setQuality, startRadio, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { sleepLeft, sleepState } from '../sleep'
 import { download } from '../songMenu'
@@ -105,16 +105,9 @@ const bgStyle = computed(() => {
 })
 
 const MODE_SHORT: Record<string, string> = { order: '顺序', loop: '循环', shuffle: '随机', single: '单曲' }
-const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
 const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
 const activeModeMeta = computed(() => REC_MODES.find(m => m.id == activeRadioMode.value) ?? REC_MODES[1])
-const canDislike = computed(() => {
-  const s = player.song
-  if (!s || s._comfort || s._revisit) return false
-  if (player.radio && player.radioMode === 'comfort') return false
-  if (s._reason && COMFORT_REASONS.has(s._reason)) return false
-  return (player.radio && player.radioMode !== 'comfort') || !!s._rec || !!s._reason || player.source?.type == 'daily'
-})
+const canDislike = computed(() => isDislikeable(player.song))
 
 const openRadioModeMenu = (e: MouseEvent) => openMenu(e, REC_MODES.map(m => ({
   label: `${m.label} · ${m.desc}`,
@@ -147,7 +140,7 @@ const more = (e: MouseEvent) => {
   const song = player.song
   if (!song) return
   const mainSinger = song.singer.split(/、|&|\/|,/)[0]?.trim()
-  const showDislike = !song._comfort && !song._revisit && !(player.radio && player.radioMode === 'comfort') && (canDislike.value || player.radio || !!song._rec || !!song._reason || player.source?.type == 'daily')
+  const showDislike = isDislikeable(song)
   openMenu(e, [
     { label: '添加到歌单', icon: 'plus', action: () => pickListFor([song]) },
     { label: '下载', icon: 'download', action: () => void download([song]) },
@@ -155,7 +148,7 @@ const more = (e: MouseEvent) => {
     { label: '回到所在列表', icon: 'locate', action: locate },
     { label: `搜索歌手：${song.singer}`, icon: 'search', action: searchSinger },
     ...(showDislike ? [
-      { label: '不喜欢这首歌', icon: 'ban', action: () => void dislikeCurrent(false) },
+      { label: '不喜欢这首歌（减少此类推荐）', icon: 'thumb-down', action: () => void dislikeCurrent(false) },
       { label: mainSinger ? `不再推荐「${mainSinger}」` : '不再推荐这位歌手', icon: 'ban', action: () => void dislikeCurrent(true) },
     ] : []),
     { divider: true },
@@ -214,7 +207,7 @@ const onlineOthers = computed(() => sync.devices.filter(d => d.online && d.id !=
           <div v-if="player.song._reason" class="reason ellipsis">{{ player.song._reason }}</div>
         </div>
         <div class="info-acts">
-          <button v-if="canDislike" class="icon-btn dislike" title="不喜欢这首" aria-label="不喜欢这首" @click="dislikeCurrent(false)"><Icon name="ban" :size="23" /></button>
+          <button v-if="canDislike" class="icon-btn dislike" title="不喜欢，切下一首并减少此类推荐" aria-label="不喜欢，切下一首并减少此类推荐" @click="dislikeCurrent(false)"><Icon name="thumb-down" :size="23" /></button>
           <button class="icon-btn love" :class="{ on: isLoved(player.song) }" aria-label="喜欢" @click="toggleLove(player.song)"><Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="26" /></button>
         </div>
       </div>
@@ -302,8 +295,8 @@ header .icon-btn { width: 44px; height: 44px; color: var(--text); }
 .singer { font-size: 15px; color: var(--text2); max-width: 100%; margin-top: 2px; text-align: left; }
 .reason { font-size: 11.5px; color: rgba(255, 255, 255, 0.72); max-width: 100%; margin-top: 3px; padding: 1px 8px; border-radius: 9px; background: rgba(255, 255, 255, 0.12); }
 .info-acts { display: flex; align-items: center; gap: 2px; flex: none; }
-.dislike { width: 44px; height: 44px; color: var(--text2); }
-.dislike:active { color: #ff7a88; }
+.dislike { width: 44px; height: 44px; color: rgba(255, 255, 255, 0.84); }
+.dislike:active { color: #ff7a88; transform: scale(0.92); }
 .love { width: 46px; height: 46px; color: var(--text); }
 .love.on { color: #ff5d7a; }
 .progress { padding: 14px 26px 0; flex: none; }

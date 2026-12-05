@@ -25,6 +25,6 @@ onActivated(load)
       <h1 class="page-title">最近播放</h1>
       <button class="btn primary" :disabled="!songs.length" @click="playList(songs, 0, queueSource)"><Icon name="play" :size="16" />播放全部</button>
     </div>
-    <SongList v-if="loaded" :songs="songs" :source="queueSource" show-source :locate-key="params._locate" empty-text="还没有播放记录" />
+    <SongList v-if="loaded" :songs="songs" :source="queueSource" allow-dislike show-source :locate-key="params._locate" empty-text="还没有播放记录" />
   </Page>
 </template>

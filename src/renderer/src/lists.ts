@@ -14,6 +14,8 @@ export interface MyList {
   removed?: string[]
   /** 是否从「舒适模式」曲池排除（仅非「我喜欢」歌单可设） */
   excludeComfort?: boolean
+  /** 是否不参与推荐种子与口味指纹（仅非「我喜欢」歌单可设） */
+  excludeRecommend?: boolean
   createdAt?: number
 }
 
@@ -24,8 +26,11 @@ export const loveList = computed(() => lists.find(l => l.id == 'love')!)
 const loveIds = computed(() => new Set(loveList.value?.songs.map(s => s.id)))
 export const isLoved = (song: Song | null | undefined) => !!song && loveIds.value.has(song.id)
 
+const songAddedListeners = new Set<(songs: Song[], listId: string) => void>()
+export const onSongAdded = (fn: (songs: Song[], listId: string) => void) => { songAddedListeners.add(fn) }
+
 const raw = (songs: Song[]) => songs.map(s => {
-  const { _reason, _playedAt, _rec, _revisit, _bucketId, _comfort, ...rest } = s as any
+  const { _reason, _playedAt, _rec, _revisit, _bucketId, _bucketIds, _comfort, _channel, _seedKey, _playlistId, _pop, ...rest } = s as any
   return markRaw(rest as Song)
 })
 
@@ -70,6 +75,15 @@ export function toggleExcludeComfort(id: string): boolean {
   return l.excludeComfort
 }
 
+export function toggleExcludeRecommend(id: string): boolean {
+  if (id === 'love') return false
+  const l = getList(id)
+  if (!l) return false
+  l.excludeRecommend = !l.excludeRecommend
+  persist()
+  return l.excludeRecommend
+}
+
 export const createList = (name: string, songs: Song[] = [], extra: Partial<MyList> = {}) => {
   const seen = new Set<string>()
   const uniq = songs.filter(s => {
@@ -109,6 +123,7 @@ export const addSongs = (listId: string, songs: Song[], toTop = false, skipRemov
   }
   if (toTop) list.songs.unshift(...fresh)
   else list.songs.push(...fresh)
+  if (!skipRemoved) for (const fn of songAddedListeners) fn(fresh, listId)
   return fresh.length
 }
 

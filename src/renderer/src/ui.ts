@@ -54,16 +54,62 @@ export const forward = () => {
 }
 
 // ---------- 轻提示 ----------
-export const toasts = reactive<Array<{ id: number, text: string, type: string }>>([])
+export interface ToastAction {
+  label: string
+  onClick: () => void | Promise<void>
+  primary?: boolean
+}
+export interface ToastItem {
+  id: number
+  text: string
+  type: 'info' | 'error' | 'success'
+  actions?: ToastAction[]
+}
+export interface ToastOptions {
+  type?: 'info' | 'error' | 'success'
+  ms?: number
+  actions?: ToastAction[]
+}
+export const toasts = reactive<ToastItem[]>([])
 let toastId = 0
-export const toast = (text: string, type: 'info' | 'error' | 'success' = 'info', ms = 2600) => {
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+export const dismissToast = (id: number) => {
+  const timer = toastTimers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    toastTimers.delete(id)
+  }
+  const i = toasts.findIndex(t => t.id == id)
+  if (i > -1) toasts.splice(i, 1)
+}
+
+export const toast = (
+  text: string,
+  typeOrOpts: 'info' | 'error' | 'success' | ToastOptions = 'info',
+  ms = 2600,
+  actions?: ToastAction[],
+): number => {
+  let type: 'info' | 'error' | 'success' = 'info'
+  let duration = ms
+  let acts = actions
+  if (typeof typeOrOpts == 'object') {
+    type = typeOrOpts.type ?? 'info'
+    duration = typeOrOpts.ms ?? (typeOrOpts.actions?.length ? 4500 : 2600)
+    acts = typeOrOpts.actions
+  } else {
+    type = typeOrOpts
+  }
   const id = ++toastId
-  toasts.push({ id, text, type })
-  if (toasts.length > 4) toasts.shift()
-  setTimeout(() => {
-    const i = toasts.findIndex(t => t.id == id)
-    if (i > -1) toasts.splice(i, 1)
-  }, type == 'error' ? ms + 1500 : ms)
+  toasts.push({ id, text, type, actions: acts?.length ? acts : undefined })
+  while (toasts.length > 4) {
+    const oldest = toasts[0]
+    if (oldest) dismissToast(oldest.id)
+    else break
+  }
+  const wait = type == 'error' ? duration + 1500 : duration
+  toastTimers.set(id, setTimeout(() => dismissToast(id), wait))
+  return id
 }
 
 // ---------- 右键菜单 ----------

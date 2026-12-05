@@ -1,7 +1,9 @@
 <script setup lang="ts">
 // 播放队列抽屉：打开时自动滚动到正在播放的歌曲
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { clearQueue, player, playQueueIndex, removeFromQueue, switchRadioMode } from '../player'
+import { type Song } from '../api'
+import { isLoved } from '../lists'
+import { clearQueue, COMFORT_REASONS, dislikeQueueIndex, player, playQueueIndex, removeFromQueue, switchRadioMode } from '../player'
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { openSongMenu } from '../songMenu'
 import { go, pickListFor } from '../ui'
@@ -72,6 +74,13 @@ const tailHint = computed(() => {
   if (activeRadioMode.value == 'explore') return '探索模式：快播完时自动探索更多新风格'
   return '推荐模式：快播完时自动补充贴合口味的新歌'
 })
+
+const canDislikeRow = (song: Song) => {
+  if (song._comfort || song._revisit) return false
+  if (player.radio && player.radioMode === 'comfort') return false
+  if (song._reason && COMFORT_REASONS.has(song._reason)) return false
+  return !!song._rec || !!song._reason || (player.radio && player.radioMode !== 'comfort') || player.source?.type == 'daily' || !isLoved(song)
+}
 </script>
 
 <template>
@@ -111,7 +120,7 @@ const tailHint = computed(() => {
           <div class="rows" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
             <div
               v-for="row in visible" :key="`${row.song.id}-${row.index}`" class="q-row" :class="{ current: row.index == player.index }"
-              @contextmenu="openSongMenu($event, row.song, { recommend: !!row.song._rec && !row.song._comfort && !row.song._revisit, play: () => playQueueIndex(row.index) })"
+              @contextmenu="openSongMenu($event, row.song, { recommend: canDislikeRow(row.song), play: () => playQueueIndex(row.index), onDislike: wholeSinger => dislikeQueueIndex(row.index, wholeSinger) })"
             >
               <span class="idx">
                 <span v-if="row.index == player.index" class="dot" />
@@ -122,7 +131,10 @@ const tailHint = computed(() => {
                 <div class="singer ellipsis">{{ row.song.singer }}</div>
               </div>
               <span class="time">{{ row.song.interval }}</span>
-              <button class="icon-btn rm" title="从队列移除" @click.stop="removeFromQueue(row.index)"><Icon name="close" :size="14" /></button>
+              <div class="q-acts">
+                <button v-if="canDislikeRow(row.song)" class="icon-btn q-dislike" title="不喜欢，移除并减少此类推荐" @click.stop="dislikeQueueIndex(row.index)"><Icon name="thumb-down" :size="14" /></button>
+                <button class="icon-btn rm" title="从队列移除" @click.stop="removeFromQueue(row.index)"><Icon name="close" :size="14" /></button>
+              </div>
             </div>
           </div>
         </div>
@@ -168,8 +180,10 @@ header { display: flex; align-items: center; gap: 4px; padding: 16px 12px 10px 1
 .name { font-size: 13.500px; }
 .singer { font-size: 12px; color: var(--text3); margin-top: 1px; }
 .time { font-size: 12px; color: var(--text3); font-variant-numeric: tabular-nums; }
-.rm { width: 26px; height: 26px; visibility: hidden; }
-.q-row:hover .rm { visibility: visible; }
+.q-acts { display: none; align-items: center; gap: 2px; flex: none; }
+.q-dislike, .rm { width: 26px; height: 26px; }
+.q-dislike:hover { color: var(--danger); background: rgba(229, 72, 77, 0.1); }
+.q-row:hover .q-acts { display: flex; }
 .q-row:hover .time { display: none; }
 .tail { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 12px; padding: 14px 0 6px; }
 .empty { line-height: 1.8; }
@@ -181,7 +195,9 @@ header { display: flex; align-items: center; gap: 4px; padding: 16px 12px 10px 1
 /* 手机：从底部弹出的面板，盖在播放页上面 */
 :root.mobile .mask { position: fixed; z-index: 70; background: rgba(8, 12, 26, 0.4); }
 :root.mobile .queue { position: fixed; left: 0; right: 0; top: auto; bottom: 0; width: auto; height: 72vh; z-index: 71; border-radius: 22px 22px 0 0; border-bottom: 0; padding-bottom: var(--safe-bottom, 0px); }
-:root.mobile .rm { visibility: visible; width: 36px; height: 36px; }
+:root.mobile .q-acts { display: flex; gap: 0; }
+:root.mobile .q-dislike, :root.mobile .rm { width: 34px; height: 34px; }
+:root.mobile .q-dislike:active { color: var(--danger); }
 :root.mobile .q-row .time { display: none; }
 :root.mobile .q-row:hover { background: none; }
 :root.mobile .q-row.current { background: var(--active); }

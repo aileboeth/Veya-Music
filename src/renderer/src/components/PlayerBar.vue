@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { formatTime, QUALITYS, qualityName } from '../api'
 import { isLoved, toggleLove } from '../lists'
-import { dislikeCurrent, modeNames, next, player, playModes, prev, seek, setMode, setQuality, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
+import { dislikeCurrent, isDislikeable, modeNames, next, player, playModes, prev, seek, setMode, setQuality, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { go, openMenu, openSheet } from '../ui'
 import { sleepLeft, sleepState } from '../sleep'
@@ -41,16 +41,9 @@ const MODE_MENU_DESC: Record<RecMode, string> = {
   recommend: '80% 新歌 + 20% 重温',
   explore: '跳出舒适圈发现新风格',
 }
-const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
 const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
 const activeModeMeta = computed(() => REC_MODES.find(m => m.id == activeRadioMode.value) ?? REC_MODES[1])
-const canDislike = computed(() => {
-  const s = player.song
-  if (!s || s._comfort || s._revisit) return false
-  if (player.radio && player.radioMode === 'comfort') return false
-  if (s._reason && COMFORT_REASONS.has(s._reason)) return false
-  return (player.radio && player.radioMode !== 'comfort') || !!s._rec || !!s._reason || player.source?.type == 'daily'
-})
+const canDislike = computed(() => isDislikeable(player.song))
 
 /** 随心听模式切换：不打断当前曲，立即替换后续队列 */
 const openRadioModeMenu = (e: MouseEvent) => {
@@ -102,8 +95,8 @@ const locate = () => {
         <button class="icon-btn love" :class="{ loved: isLoved(player.song) }" :title="isLoved(player.song) ? '取消喜欢' : '喜欢'" @click="toggleLove(player.song)">
           <Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="19" />
         </button>
-        <button v-if="canDislike" class="icon-btn dislike" title="不喜欢这首，以后不再推荐并切到下一首" @click="dislikeCurrent(false)">
-          <Icon name="ban" :size="17" />
+        <button v-if="canDislike" class="icon-btn dislike" title="不喜欢，切下一首并减少此类推荐" @click="dislikeCurrent(false)">
+          <Icon name="thumb-down" :size="18" />
         </button>
       </template>
       <div v-else class="idle dim">Veya Music · 听见你的喜欢</div>
@@ -171,7 +164,7 @@ const locate = () => {
 .from { display: flex; align-items: center; gap: 3px; max-width: 100%; font-size: 11px; color: var(--text3); width: fit-content; transition: color .15s; }
 .from:hover { color: var(--accent); }
 .love.loved { color: #ff4d6d; }
-.dislike:hover { color: var(--danger); }
+.dislike:hover { color: var(--danger); background: rgba(229, 72, 77, 0.1); }
 .idle { font-size: 13px; padding-left: 4px; }
 .remote { position: absolute; left: 20px; bottom: 84px; max-width: 420px; }
 

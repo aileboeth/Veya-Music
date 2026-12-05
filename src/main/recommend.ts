@@ -8,6 +8,7 @@ import {
   BUCKET_MAP,
   EXPLORABLE_BUCKETS,
   cleanSingerName,
+  cleanTitle,
   detectSongLanguage,
   isNoiseTag,
   isNoisyTitle,
@@ -17,6 +18,7 @@ import {
   matchBucketsFromText,
   nameKey,
   singersOf,
+  singersOverlap,
   type TaxonomyBucket,
 } from './recTaxonomy'
 import {
@@ -24,6 +26,7 @@ import {
   fetchBucketCandidates,
   fetchWyPlaylistTracks,
   getAllHarvestedTxMeta,
+  getHarvestedTxMeta,
   searchCoOccurrencePlaylists,
   sortSourcesByPreference,
   txSimilar,
@@ -52,12 +55,13 @@ export interface RecordEvent {
   type: 'play' | 'done' | 'skip'
   from?: string
   partial?: boolean
+  auto?: boolean
 }
 
 const DAY = 86400_000
 const HOUR = 3600_000
 
-/** sp = 从搜索结果点开播放的次数；days = 在多少个不同日子里听过；lastSkip / skipStreak / partialSkips = 跳过负反馈 */
+/** sp = 从搜索结果点开播放的次数；days = 在多少个不同日子里听过；lastSkip / skipStreak / quickSkips / partialSkips = 跳过负反馈；autoDone / manualPlays = 区分主动点播与挂机自然播完 */
 export interface SongStat {
   s: any
   plays: number
@@ -71,6 +75,9 @@ export interface SongStat {
   lastSkip?: number
   skipStreak?: number
   partialSkips?: number
+  autoDone?: number
+  manualPlays?: number
+  quickSkips?: number
 }
 
 interface Stats {
@@ -78,10 +85,35 @@ interface Stats {
   recent: Array<{ id: string, t: number }>
 }
 
+export interface NegWeightEntry {
+  w: number
+  t: number
+}
+
 export interface RecMemory {
   shown: Record<string, number>
   explored: Record<string, number>
   dislikedBuckets?: Record<string, number>
+  negBuckets?: Record<string, NegWeightEntry>
+  negSingers?: Record<string, NegWeightEntry>
+  negSeeds?: Record<string, NegWeightEntry>
+  negPlaylists?: Record<string, NegWeightEntry>
+  negNeighbors?: Record<string, NegWeightEntry>
+}
+
+export interface DislikeResult {
+  ok: boolean
+  token: string
+  affectedBuckets: string[]
+  seedKey?: string
+  playlistId?: string
+  singer?: string
+}
+
+const stripPop = (song: any) => {
+  if (!song || !('_pop' in song)) return song
+  const { _pop, ...rest } = song
+  return rest
 }
 
 interface TasteFingerprint {
@@ -120,6 +152,9 @@ export const mergedStats = (): Stats => {
       cur.sp = (cur.sp ?? 0) + (st.sp ?? 0) || undefined
       cur.days = (cur.days ?? 0) + (st.days ?? 0) || undefined
       cur.partialSkips = (cur.partialSkips ?? 0) + (st.partialSkips ?? 0) || undefined
+      cur.autoDone = (cur.autoDone ?? 0) + (st.autoDone ?? 0) || undefined
+      cur.manualPlays = (cur.manualPlays ?? 0) + (st.manualPlays ?? 0) || undefined
+      cur.quickSkips = (cur.quickSkips ?? 0) + (st.quickSkips ?? 0) || undefined
       const lastSkip = Math.max(cur.lastSkip ?? 0, st.lastSkip ?? 0)
       if (lastSkip > 0) cur.lastSkip = lastSkip
       // 哪台设备最近一次操作更晚，skipStreak 就更能反映最新态度（否则取较大值防漏罚）
@@ -149,13 +184,82 @@ export const mergedStats = (): Stats => {
 const getDislikes = () => load<{ songs: Record<string, any>, singers: string[] }>('dislikes', { songs: {}, singers: [] })
 const dislikedInfos = () => Object.values(getDislikes().songs ?? {}).filter(v => v && typeof v === 'object' && v.name) as any[]
 
-// ---------- 曝光记忆 & 探索冷却（落盘 recMemory，通过 Veya Sync 键 R 同步） ----------
+// ---------- 曝光记忆、探索冷却 & 四层负向画像（落盘 recMemory，通过 Veya Sync 键 R 同步） ----------
 
 const MAX_SHOWN = 250
 const MAX_EXPLORED = 30
 const SHOWN_TTL = 7 * DAY
 const EXPLORED_COOLDOWN = 3 * DAY
 const DISLIKED_BUCKET_COOLDOWN = 7 * DAY
+
+const NEG_BUCKET_CAP = 40
+const NEG_BUCKET_HALF_LIFE = 21 * DAY
+const NEG_BUCKET_TTL = 60 * DAY
+
+const NEG_SINGER_CAP = 100
+const NEG_SINGER_HALF_LIFE = 30 * DAY
+const NEG_SINGER_TTL = 90 * DAY
+
+const NEG_SEED_CAP = 80
+const NEG_SEED_HALF_LIFE = 14 * DAY
+const NEG_SEED_TTL = 45 * DAY
+
+const NEG_PLAYLIST_CAP = 80
+const NEG_PLAYLIST_HALF_LIFE = 30 * DAY
+const NEG_PLAYLIST_TTL = 60 * DAY
+
+const NEG_NEIGHBOR_CAP = 400
+const NEG_NEIGHBOR_HALF_LIFE = 21 * DAY
+const NEG_NEIGHBOR_TTL = 45 * DAY
+
+const emptyRecMemory = (): RecMemory => ({
+  shown: {},
+  explored: {},
+  dislikedBuckets: {},
+  negBuckets: {},
+  negSingers: {},
+  negSeeds: {},
+  negPlaylists: {},
+  negNeighbors: {},
+})
+
+const effectiveNegWeight = (
+  map: Record<string, NegWeightEntry> | undefined,
+  key: string,
+  halfLifeMs: number,
+  now = Date.now(),
+): number => {
+  if (!map || !key) return 0
+  const e = map[key]
+  if (!e || typeof e.w !== 'number' || !Number.isFinite(e.w) || e.w <= 0) return 0
+  if (typeof e.t !== 'number' || !Number.isFinite(e.t)) return 0
+  const age = Math.max(0, now - e.t)
+  return e.w * Math.pow(0.5, age / halfLifeMs)
+}
+
+interface NegDeltaRecord {
+  key: string
+  prev: NegWeightEntry | undefined
+  delta: number
+  writtenT: number
+  writtenW: number
+}
+
+const addNegWeight = (
+  map: Record<string, NegWeightEntry>,
+  key: string,
+  delta: number,
+  halfLifeMs: number,
+  now: number,
+  maxW = 8,
+): NegDeltaRecord | null => {
+  if (!key || !Number.isFinite(delta) || delta <= 0) return null
+  const prevRaw = map[key] ? { ...map[key] } : undefined
+  const prevEff = effectiveNegWeight(map, key, halfLifeMs, now)
+  const nextW = Number(Math.min(maxW, prevEff + delta).toFixed(4))
+  map[key] = { w: nextW, t: now }
+  return { key, prev: prevRaw, delta, writtenT: now, writtenW: nextW }
+}
 
 const pruneRecMemory = (mem: RecMemory, now = Date.now()): RecMemory => {
   const cleanRecord = (rec: Record<string, number> | undefined, ttl: number, cap: number) => {
@@ -165,20 +269,63 @@ const pruneRecMemory = (mem: RecMemory, now = Date.now()): RecMemory => {
       .slice(0, cap)
     return Object.fromEntries(entries)
   }
+  const cleanWeighted = (
+    rec: Record<string, NegWeightEntry> | undefined,
+    ttl: number,
+    halfLife: number,
+    cap: number,
+  ): Record<string, NegWeightEntry> => {
+    const entries = Object.entries(rec ?? {})
+      .filter(([k, v]) =>
+        k && v && typeof v === 'object' &&
+        typeof v.w === 'number' && Number.isFinite(v.w) && v.w > 0.01 &&
+        typeof v.t === 'number' && Number.isFinite(v.t) && now - v.t < ttl,
+      )
+      .map(([k, v]) => {
+        const eff = v.w * Math.pow(0.5, Math.max(0, now - v.t) / halfLife)
+        return [k, { w: Number(v.w.toFixed(4)), t: v.t }, eff] as const
+      })
+      .filter(([, , eff]) => eff > 0.02)
+      .sort((a, b) => b[2] - a[2] || b[1].t - a[1].t)
+      .slice(0, cap)
+      .map(([k, v]) => [k, v] as [string, NegWeightEntry])
+    return Object.fromEntries(entries)
+  }
   return {
     shown: cleanRecord(mem?.shown, SHOWN_TTL, MAX_SHOWN),
     explored: cleanRecord(mem?.explored, 7 * DAY, MAX_EXPLORED),
     dislikedBuckets: cleanRecord(mem?.dislikedBuckets, 14 * DAY, MAX_EXPLORED),
+    negBuckets: cleanWeighted(mem?.negBuckets, NEG_BUCKET_TTL, NEG_BUCKET_HALF_LIFE, NEG_BUCKET_CAP),
+    negSingers: cleanWeighted(mem?.negSingers, NEG_SINGER_TTL, NEG_SINGER_HALF_LIFE, NEG_SINGER_CAP),
+    negSeeds: cleanWeighted(mem?.negSeeds, NEG_SEED_TTL, NEG_SEED_HALF_LIFE, NEG_SEED_CAP),
+    negPlaylists: cleanWeighted(mem?.negPlaylists, NEG_PLAYLIST_TTL, NEG_PLAYLIST_HALF_LIFE, NEG_PLAYLIST_CAP),
+    negNeighbors: cleanWeighted(mem?.negNeighbors, NEG_NEIGHBOR_TTL, NEG_NEIGHBOR_HALF_LIFE, NEG_NEIGHBOR_CAP),
   }
 }
 
 const getRecMemory = (): RecMemory => {
-  const raw = load<RecMemory>('recMemory', { shown: {}, explored: {}, dislikedBuckets: {} })
+  const raw = load<RecMemory>('recMemory', emptyRecMemory())
   return pruneRecMemory(raw)
 }
 
 const saveRecMemory = (mem: RecMemory) => {
   save('recMemory', pruneRecMemory(mem))
+}
+
+const pickTopBucketIds = (raw: Iterable<string>, limit = 4): string[] => {
+  const uniq = new Set<string>()
+  for (const id of raw) {
+    if (id && BUCKET_MAP.has(id)) uniq.add(id)
+  }
+  const rank = (id: string) => {
+    if (id === 'genre_pop') return 3
+    if (id === 'lang_zh') return 2
+    const dim = BUCKET_MAP.get(id)?.dim
+    if (dim === 'genre') return 0
+    if (dim === 'era') return 1
+    return 1.5
+  }
+  return [...uniq].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).slice(0, limit)
 }
 
 const recordImpressions = (songs: any[]) => {
@@ -204,23 +351,26 @@ const recordExploredBuckets = (bucketIds: string[]) => {
   saveRecMemory(mem)
 }
 
-// ---------- 记录听歌行为（兼容旧签名 record(song, type, from) 与新签名 record(song, { type, from, partial })） ----------
+// ---------- 记录听歌行为（兼容旧签名 record(song, type, from) 与新签名 record(song, { type, from, partial, auto })） ----------
 
 export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEvent, legacyFrom?: string) => {
   if (!song?.id) return
   const type = typeof evOrType === 'string' ? evOrType : evOrType?.type
   const from = typeof evOrType === 'string' ? legacyFrom : evOrType?.from
   const partial = typeof evOrType === 'object' && evOrType ? !!evOrType.partial : false
+  const auto = typeof evOrType === 'object' && evOrType ? !!evOrType.auto : false
   if (type !== 'play' && type !== 'done' && type !== 'skip') return
 
   const stats = getStats()
   const now = Date.now()
-  const st = stats.songs[song.id] ??= { s: song, plays: 0, done: 0, skips: 0, last: 0, first: now }
-  st.s = song
+  const cleanSong = stripPop(song)
+  const st = stats.songs[song.id] ??= { s: cleanSong, plays: 0, done: 0, skips: 0, last: 0, first: now }
+  st.s = cleanSong
 
   if (type === 'play') {
     st.last = now
     st.plays++
+    if (from !== 'radio') st.manualPlays = (st.manualPlays ?? 0) + 1
     if (from === 'search') st.sp = (st.sp ?? 0) + 1
     const day = new Date(now).toDateString()
     if (st.day !== day) {
@@ -233,6 +383,7 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
   } else if (type === 'done') {
     st.last = now
     st.done++
+    if (auto || from === 'radio') st.autoDone = (st.autoDone ?? 0) + 1
     st.skipStreak = 0
   } else if (type === 'skip') {
     // 关键修复：跳过绝不覆盖 st.last，防止把跳过歌顶到「最近播放」顶部并刷新衰减
@@ -240,6 +391,7 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
     st.lastSkip = now
     st.skipStreak = (st.skipStreak ?? 0) + 1
     if (partial) st.partialSkips = (st.partialSkips ?? 0) + 1
+    else st.quickSkips = (st.quickSkips ?? 0) + 1
   }
 
   const ids = Object.keys(stats.songs)
@@ -269,9 +421,10 @@ export const clearStats = () => {
   save('stats', { songs: {}, recent: [] }, true)
   save('statsRemote', {}, true)
   save('daily', null, true)
-  save('recMemory', { shown: {}, explored: {}, dislikedBuckets: {} }, true)
+  save('recMemory', emptyRecMemory(), true)
   save('recTaste', null, true)
   tasteMemCache = null
+  dislikeUndoHistory.clear()
 }
 
 // ---------- 画像与统一过滤集合 ----------
@@ -287,13 +440,22 @@ interface ScoredEntry {
   inLove: boolean
   inCustom: boolean
   inCollected: boolean
+  inExcludedRec: boolean
+  excludedFromRecommend: boolean
+  qualifiedHistory: boolean
   inComfort: boolean
   primaryListName: string
   listCount: number
   downloaded: boolean
   plays: number
   done: number
+  autoDone: number
+  manualPlays: number
   skips: number
+  quickSkips: number
+  partialSkips: number
+  sp: number
+  days: number
   last: number
   lastSkip: number
   skipStreak: number
@@ -305,6 +467,8 @@ interface UserProfile {
   byKey: Map<string, ScoredEntry>
   seeds: ScoredEntry[]
   lovePool: ScoredEntry[]
+  heardListPool: ScoredEntry[]
+  unheardListPool: ScoredEntry[]
   listPool: ScoredEntry[]
   historyPool: ScoredEntry[]
   comfortPool: ScoredEntry[]
@@ -312,6 +476,8 @@ interface UserProfile {
   topArtists: Array<[string, number]>
   libraryIds: Set<string>
   libraryKeys: Set<string>
+  libraryTitleSingers: Map<string, Set<string>>
+  recLibraryCount: number
   knownSongKeys: Set<string>
   knownArtists: Set<string>
   dislikedIds: Set<string>
@@ -395,6 +561,7 @@ export const buildProfile = (): UserProfile => {
   const byKey = new Map<string, ScoredEntry>()
   const libraryIds = new Set<string>()
   const libraryKeys = new Set<string>()
+  const libraryTitleSingers = new Map<string, Set<string>>()
   const knownSongKeys = new Set<string>()
   const knownArtists = new Set<string>()
   let totalListsSongCount = 0
@@ -417,13 +584,22 @@ export const buildProfile = (): UserProfile => {
         inLove: false,
         inCustom: false,
         inCollected: false,
+        inExcludedRec: false,
+        excludedFromRecommend: false,
+        qualifiedHistory: false,
         inComfort: false,
         primaryListName: '',
         listCount: 0,
         downloaded: dl,
         plays: 0,
         done: 0,
+        autoDone: 0,
+        manualPlays: 0,
         skips: 0,
+        quickSkips: 0,
+        partialSkips: 0,
+        sp: 0,
+        days: 0,
         last: 0,
         lastSkip: 0,
         skipStreak: 0,
@@ -439,8 +615,6 @@ export const buildProfile = (): UserProfile => {
   }
 
   // 聚合播放统计（按 nameKey 合并不同平台的同一首歌）
-  const statSpByKey = new Map<string, number>()
-  const statDaysByKey = new Map<string, number>()
   for (const [id, st] of Object.entries(stats.songs)) {
     if (!st?.s) continue
     const entry = ensureEntry(st.s)
@@ -448,12 +622,16 @@ export const buildProfile = (): UserProfile => {
     entry.ids.add(id)
     entry.plays += st.plays ?? 0
     entry.done += st.done ?? 0
+    entry.autoDone += st.autoDone ?? 0
+    entry.manualPlays += st.manualPlays ?? 0
     entry.skips += st.skips ?? 0
+    entry.quickSkips += st.quickSkips ?? 0
+    entry.partialSkips += st.partialSkips ?? 0
+    entry.sp += st.sp ?? 0
+    entry.days += st.days ?? 0
     if ((st.last ?? 0) > entry.last) entry.last = st.last
     if ((st.lastSkip ?? 0) > entry.lastSkip) entry.lastSkip = st.lastSkip
     if ((st.skipStreak ?? 0) > entry.skipStreak) entry.skipStreak = st.skipStreak ?? 0
-    if (st.sp) statSpByKey.set(entry.key, (statSpByKey.get(entry.key) ?? 0) + st.sp)
-    if (st.days) statDaysByKey.set(entry.key, (statDaysByKey.get(entry.key) ?? 0) + st.days)
 
     if (st.plays > 0 || st.done > 0 || st.skips > 0) {
       knownSongKeys.add(entry.key)
@@ -471,6 +649,7 @@ export const buildProfile = (): UserProfile => {
     const isCollected = !isLove && !!(l.source || l.sourceListId)
     const isCustom = !isLove && !isCollected
     const allowComfort = isLove || l.excludeComfort !== true
+    const excludeRec = !isLove && l.excludeRecommend === true
     const listRemoved = new Set<string>((l.removed ?? []).map(String))
     const seenInList = new Set<string>()
     for (const song of l.songs) {
@@ -481,16 +660,26 @@ export const buildProfile = (): UserProfile => {
       if (!entry) continue
       libraryKeys.add(entry.key)
       knownSongKeys.add(entry.key)
+      const ct = cleanTitle(song.name)
+      if (ct.length >= 2 && song.singer) {
+        let sset = libraryTitleSingers.get(ct)
+        if (!sset) libraryTitleSingers.set(ct, sset = new Set())
+        sset.add(String(song.singer))
+      }
       for (const a of singersOf(song.singer)) {
         const ca = cleanSingerName(a)
         if (ca) knownArtists.add(ca)
       }
       if (seenInList.has(entry.key)) continue
       seenInList.add(entry.key)
-      entry.listCount++
-      if (isLove) entry.inLove = true
-      else if (isCustom) entry.inCustom = true
-      else if (isCollected) entry.inCollected = true
+      if (excludeRec) {
+        entry.inExcludedRec = true
+      } else {
+        entry.listCount++
+        if (isLove) entry.inLove = true
+        else if (isCustom) entry.inCustom = true
+        else if (isCollected) entry.inCollected = true
+      }
       if (allowComfort) {
         entry.inComfort = true
         if (!entry.primaryListName && !isLove && l.name) entry.primaryListName = String(l.name)
@@ -508,65 +697,92 @@ export const buildProfile = (): UserProfile => {
   }
   for (const s of dislikedSingers) knownArtists.add(s)
 
-  // 3. 计算最终分（先算对数播放分 + 曲库加分，再统一扣跳过惩罚！）
+  // 3. 计算最终分（分层曲库权重 + 陌生歌防漂移铁律 + 跳过惩罚）
   let liveCount = 0
   let instCount = 0
   let libTotal = 0
+  let recLibraryCount = 0
 
   const artists = new Map<string, number>()
   const entries: ScoredEntry[] = []
 
   for (const e of byKey.values()) {
-    const inAnyList = e.inLove || e.inCustom || e.inCollected
+    const inRecList = e.inLove || e.inCustom || e.inCollected
+    const inAnyList = inRecList || e.inExcludedRec
+    e.excludedFromRecommend = e.inExcludedRec && !inRecList
     // dislikes 全局生效；list.removed 仅在歌曲不属于任何当前歌单时生效（避免从导入歌单删歌误伤「我喜欢」）
     const banned = isDislikedSong(e.song, e.key) || (!inAnyList && isRemovedSong(e.song, e.key))
-    const sp = statSpByKey.get(e.key) ?? 0
-    const days = statDaysByKey.get(e.key) ?? 1
+    const sp = e.sp
+    const days = e.days || 1
 
-    if (inAnyList) {
+    if (inRecList) {
       libTotal++
+      recLibraryCount++
       if (isNoisyTitle(e.song.name, { allowLive: false, allowInstrumental: true }) && !isNoisyTitle(e.song.name, { allowLive: true, allowInstrumental: true })) liveCount++
       if (isNoisyTitle(e.song.name, { allowLive: true, allowInstrumental: false }) && !isNoisyTitle(e.song.name, { allowLive: true, allowInstrumental: true })) instCount++
     }
 
-    // 对数缩放播放分（半衰期 30 天）
+    // 对数缩放播放分（半衰期 30 天；被动挂机完播权重远低于主动点播）
     const ageDays = e.last > 0 ? Math.max(0, (now - e.last) / DAY) : 365
     const decay = 0.25 + 0.75 * Math.pow(0.5, ageDays / 30)
-    let playScore = Math.log1p(e.done * 1.2 + e.plays * 0.25) * decay
+    const manualDone = Math.max(0, e.done - e.autoDone)
+    let playScore = Math.log1p(manualDone * 1.2 + e.autoDone * 0.45 + e.plays * 0.2 + e.manualPlays * 0.15) * decay
 
     // 主动搜索听歌信号：只搜一次没听完且未收藏当好奇点击；听完/收藏给明确加分
     if (sp > 0) {
-      if (!e.done && !inAnyList) {
+      if (!e.done && !inRecList) {
         playScore = 0
-      } else if (inAnyList || e.done > e.skips) {
-        e.searched = inAnyList || e.done >= 2 || days >= 2
+      } else if (inRecList || e.done > e.skips) {
+        e.searched = inRecList || e.done >= 2 || days >= 2
         playScore += e.searched ? 1.1 : 0.35
       }
     }
 
-    // 曲库基础分
+    // 曲库权重分层（严格保证任何用户手动收藏/喜欢的歌曲权重 > 挂机播完的陌生歌）
     let baseLib = 0
-    if (e.inLove) baseLib += 3.0
-    else if (e.inCustom) baseLib += 1.8
-    else if (e.inCollected) baseLib += 1.3
+    if (e.inLove) baseLib += 3.4
+    else if (e.inCustom) baseLib += 2.4
+    else if (e.inCollected) baseLib += e.done > 0 ? 1.8 : 0.95
+    else if (e.inExcludedRec) baseLib += 1.5
     if (e.listCount > 1) baseLib += Math.min(1.2, (e.listCount - 1) * 0.4)
     if (e.downloaded) baseLib += 0.5
 
-    // 跳过惩罚扣在曲库加分之后！确保歌单里总被跳过的歌大幅降权
-    let skipPenalty = e.skips * 0.9 + e.skipStreak * 0.6
+    // 跳过惩罚扣在曲库加分之后：15s 内秒切惩罚更重，半途切温和惩罚
+    const partialCount = e.partialSkips
+    const quickCount = Math.max(e.quickSkips, e.skips - partialCount)
+    let skipPenalty = quickCount * 1.15 + partialCount * 0.45 + e.skipStreak * 0.6
     if (e.lastSkip > 0 && now - e.lastSkip < 48 * HOUR) skipPenalty += 1.5
+
+    // 陌生歌防漂移铁律
+    const isStranger = !inAnyList && !e.downloaded
+    const qualifiedHistory =
+      (days >= 2 && e.done >= 2) ||
+      (e.manualPlays >= 1 && e.done >= 2) ||
+      (sp > 0 && e.done >= 1)
+    e.qualifiedHistory = qualifiedHistory
+    const passiveOnceStranger =
+      isStranger && e.done <= 1 && (e.autoDone >= 1 || e.manualPlays === 0) && days < 2 && !(sp > 0 && e.done >= 1)
 
     e.playScore = playScore
     e.baseLib = baseLib
     e.skipPenalty = skipPenalty
     e.w = playScore + baseLib - skipPenalty
 
+    if (passiveOnceStranger || (isStranger && !qualifiedHistory)) {
+      if (e.w > 0.2) e.w = 0.2
+    } else if (isStranger && qualifiedHistory && e.autoDone > 0 && e.manualPlays === 0 && sp === 0) {
+      // 纯挂机跨日完播的陌生歌封顶在 0.85，严格低于未听收藏歌 0.95
+      if (e.w > 0.85) e.w = 0.85
+    }
+
     if (banned) continue
 
-    // 更新歌手亲和度（含跳过负分贡献，但不让极少量跳过把整位歌手打成负无穷）
-    for (const singer of singersOf(e.song.singer)) {
-      const delta = e.w >= 0 ? e.w : Math.max(-2.0, e.w * 0.5)
-      artists.set(singer, (artists.get(singer) ?? 0) + delta)
+    // 更新歌手亲和度（跳过「不参与推荐」歌单的独占歌，以及未达标的陌生歌正向加分）
+    if (!e.excludedFromRecommend && !(isStranger && !qualifiedHistory && e.w > 0)) {
+      for (const singer of singersOf(e.song.singer)) {
+        const delta = e.w >= 0 ? e.w : Math.max(-2.0, e.w * 0.5)
+        artists.set(singer, (artists.get(singer) ?? 0) + delta)
+      }
     }
 
     entries.push(e)
@@ -582,12 +798,21 @@ export const buildProfile = (): UserProfile => {
     if (dislikedSingers.has(cleanSingerName(name))) artists.delete(name)
   }
 
-  const seeds = entries.filter(e => e.w > 0.35 && e.skipStreak === 0 && (e.lastSkip === 0 || now - e.lastSkip > 24 * HOUR))
+  const seeds = entries
+    .filter(e =>
+      !e.excludedFromRecommend &&
+      e.w > 0.35 &&
+      e.skipStreak === 0 &&
+      (e.lastSkip === 0 || now - e.lastSkip > 24 * HOUR) &&
+      (e.inLove || e.inCustom || e.inCollected || e.downloaded || e.qualifiedHistory),
+    )
     .sort((a, b) => b.w - a.w)
 
   const lovePool = seeds.filter(e => e.inLove)
+  const heardListPool = seeds.filter(e => !e.inLove && (e.inCustom || e.inCollected) && (e.done > 0 || e.plays > 0))
+  const unheardListPool = seeds.filter(e => !e.inLove && (e.inCustom || e.inCollected) && e.done === 0 && e.plays === 0)
   const listPool = seeds.filter(e => !e.inLove && (e.inCustom || e.inCollected))
-  const historyPool = seeds.filter(e => !e.inLove && !e.inCustom && !e.inCollected && e.done >= 1)
+  const historyPool = seeds.filter(e => !e.inLove && !e.inCustom && !e.inCollected && (e.downloaded ? e.done >= 1 : e.qualifiedHistory))
   const comfortPool = entries.filter(e => e.inComfort)
 
   const topArtists = [...artists.entries()].filter(([, w]) => w > 0.3).sort((a, b) => b[1] - a[1])
@@ -597,6 +822,8 @@ export const buildProfile = (): UserProfile => {
     byKey,
     seeds,
     lovePool,
+    heardListPool,
+    unheardListPool,
     listPool,
     historyPool,
     comfortPool,
@@ -604,6 +831,8 @@ export const buildProfile = (): UserProfile => {
     topArtists,
     libraryIds,
     libraryKeys,
+    libraryTitleSingers,
+    recLibraryCount,
     knownSongKeys,
     knownArtists,
     dislikedIds,
@@ -638,12 +867,18 @@ const weightedPickUniqueArtist = (
   count: number,
   usedKeys: Set<string>,
   usedArtists: Set<string>,
+  recMem?: RecMemory,
+  now = Date.now(),
 ): ScoredEntry[] => {
   const avail = pool.filter(e => !usedKeys.has(e.key) && !usedArtists.has(cleanSingerName(mainSinger(e.song))))
   const picked: ScoredEntry[] = []
   while (avail.length && picked.length < count) {
-    // 亚线性权重：避免顶部几首把后面的歌单曲目挤到 0 概率
-    const weights = avail.map(e => Math.pow(Math.max(0.1, e.w), 0.7))
+    // 亚线性权重 + 负向种子降权（Math.pow(0.55, effNegSeedW)）
+    const weights = avail.map(e => {
+      const effNeg = effectiveNegWeight(recMem?.negSeeds, e.key, NEG_SEED_HALF_LIFE, now)
+      const negMult = effNeg > 0 ? Math.pow(0.55, effNeg) : 1
+      return Math.max(0.01, Math.pow(Math.max(0.1, e.w), 0.7) * negMult)
+    })
     const total = weights.reduce((a, b) => a + b, 0)
     let r = Math.random() * total
     let idx = 0
@@ -665,19 +900,30 @@ const weightedPickUniqueArtist = (
   return picked
 }
 
-/** 分层抽样：40% 我喜欢 + 35% 自建/收藏歌单 + 25% 近期高完播历史，每歌手最多 1 首，全曲库覆盖 */
+const allocateQuotas = (total: number, ratios: number[]): number[] => {
+  if (total <= 0) return ratios.map(() => 0)
+  const exact = ratios.map(r => total * r)
+  const floors = exact.map(Math.floor)
+  let rem = total - floors.reduce((a, b) => a + b, 0)
+  const order = exact.map((v, i) => ({ i, frac: v - floors[i] })).sort((a, b) => b.frac - a.frac || a.i - b.i)
+  for (let k = 0; k < rem && k < order.length; k++) floors[order[k].i]++
+  return floors
+}
+
+/** 分层抽样：55% 我喜欢 + 25% 听过的自建/收藏歌单 + 10% 未听过的自建/收藏歌单 + 10% 达标历史，每歌手最多 1 首 */
 const sampleStratifiedSeeds = (
   profile: UserProfile,
   totalCount: number,
   explicitSeeds?: any[],
+  recMem?: RecMemory,
 ): Array<{ song: any, w: number, searched?: boolean, explicit?: boolean }> => {
   const out: Array<{ song: any, w: number, searched?: boolean, explicit?: boolean }> = []
   const usedKeys = new Set<string>()
   const usedArtists = new Set<string>()
   const now = Date.now()
 
-  // 1. 优先纳入有效显式种子（如单曲电台 / 本次电台完整听完的歌；自动剔除拉黑或刚跳过的歌防漂移）
-  const cleanExplicit = (explicitSeeds ?? []).filter(s => {
+  // 1. 优先纳入有效显式种子（自动剔除拉黑、已删、刚跳过的歌）
+  const baseExplicit = (explicitSeeds ?? []).filter(s => {
     if (!s?.id || !s.name) return false
     const k = nameKey(s)
     if (profile.dislikedIds.has(s.id) || profile.dislikedKeys.has(k)) return false
@@ -689,7 +935,24 @@ const sampleStratifiedSeeds = (
     return true
   })
 
-  const maxExplicit = cleanExplicit.length === 1 ? 1 : Math.min(4, cleanExplicit.length)
+  // 单曲相似电台：显式传入恰好 1 首且有效，仍强锚定该曲
+  const isSingleRadio = (explicitSeeds?.length ?? 0) === 1 && baseExplicit.length === 1
+
+  // 普通随心听兜底：不在曲库且不满足“真喜欢”（done < 2 && manualPlays === 0）直接丢弃，且最多占 2 个名额
+  const cleanExplicit = isSingleRadio
+    ? baseExplicit
+    : baseExplicit.filter(s => {
+        const k = nameKey(s)
+        const inLib = profile.libraryIds.has(s.id) || profile.libraryKeys.has(k)
+        const entry = profile.byKey.get(k)
+        if (entry?.excludedFromRecommend) return false
+        if (!inLib && (!entry || (entry.done < 2 && entry.manualPlays === 0))) return false
+        const effNeg = effectiveNegWeight(recMem?.negSeeds, k, NEG_SEED_HALF_LIFE, now)
+        if (effNeg >= 1.0) return false
+        return true
+      })
+
+  const maxExplicit = isSingleRadio ? 1 : Math.min(2, cleanExplicit.length)
   for (const s of cleanExplicit.slice(-maxExplicit)) {
     const k = nameKey(s)
     if (usedKeys.has(k)) continue
@@ -697,30 +960,33 @@ const sampleStratifiedSeeds = (
     const artist = cleanSingerName(mainSinger(s))
     if (artist) usedArtists.add(artist)
     const entry = profile.byKey.get(k)
-    out.push({ song: s, w: Math.max(3.5, (entry?.w ?? 2.5) * 1.35), searched: entry?.searched, explicit: true })
+    const effNeg = isSingleRadio ? 0 : effectiveNegWeight(recMem?.negSeeds, k, NEG_SEED_HALF_LIFE, now)
+    const negMult = effNeg > 0 ? Math.pow(0.55, effNeg) : 1
+    out.push({ song: s, w: Math.max(3.5, (entry?.w ?? 2.5) * 1.35) * negMult, searched: entry?.searched, explicit: true })
   }
 
-  // 单曲电台（只给 1 首显式种子）：少量补 2 首画像种子保多样性，主体仍强锚定该曲
-  const targetTotal = cleanExplicit.length === 1 ? Math.min(totalCount, 4) : totalCount
+  // 单曲电台（只给 1 首显式种子）：少量补 2~3 首画像种子保多样性，主体仍强锚定该曲
+  const targetTotal = isSingleRadio ? Math.min(totalCount, 4) : totalCount
   const remain = Math.max(0, targetTotal - out.length)
   if (!remain) return out
 
-  const loveTarget = Math.round(remain * 0.4)
-  const listTarget = Math.round(remain * 0.35)
-  const histTarget = Math.max(0, remain - loveTarget - listTarget)
+  const [loveTarget, heardTarget, unheardTarget, histTarget] = allocateQuotas(remain, [0.55, 0.25, 0.10, 0.10])
 
-  const pLove = weightedPickUniqueArtist(profile.lovePool, loveTarget, usedKeys, usedArtists)
-  const pList = weightedPickUniqueArtist(profile.listPool, listTarget, usedKeys, usedArtists)
-  const pHist = weightedPickUniqueArtist(profile.historyPool, histTarget, usedKeys, usedArtists)
-  const picked = [...pLove, ...pList, ...pHist]
+  const pLove = weightedPickUniqueArtist(profile.lovePool, loveTarget, usedKeys, usedArtists, recMem, now)
+  const pHeard = weightedPickUniqueArtist(profile.heardListPool, heardTarget, usedKeys, usedArtists, recMem, now)
+  const pUnheard = weightedPickUniqueArtist(profile.unheardListPool, unheardTarget, usedKeys, usedArtists, recMem, now)
+  const pHist = weightedPickUniqueArtist(profile.historyPool, histTarget, usedKeys, usedArtists, recMem, now)
+  const picked = [...pLove, ...pHeard, ...pUnheard, ...pHist]
 
   // 若某一层不足，从全量 seeds 中按剩余配额补齐（无前 50 截断！）
   if (picked.length < remain) {
-    picked.push(...weightedPickUniqueArtist(profile.seeds, remain - picked.length, usedKeys, usedArtists))
+    picked.push(...weightedPickUniqueArtist(profile.seeds, remain - picked.length, usedKeys, usedArtists, recMem, now))
   }
 
   for (const e of picked) {
-    out.push({ song: e.song, w: e.w, searched: e.searched })
+    const effNeg = effectiveNegWeight(recMem?.negSeeds, e.key, NEG_SEED_HALF_LIFE, now)
+    const negMult = effNeg > 0 ? Math.pow(0.55, effNeg) : 1
+    out.push({ song: e.song, w: Math.max(0.2, e.w * negMult), searched: e.searched })
   }
   return out
 }
@@ -750,10 +1016,13 @@ const buildLocalTasteSignals = (profile: UserProfile) => {
     else if (b.dim === 'era') eraRaw[id] = (eraRaw[id] ?? 0) + weight
   }
 
-  // 1. 全曲库 + 听歌记录的脚本/语种即时检测
+  // 1. 全曲库 + 达标听歌记录的脚本/语种即时检测（排除 excludeRecommend 独占歌与未达标陌生歌）
   const txMeta = getAllHarvestedTxMeta()
   for (const e of profile.entries) {
-    const w = Math.max(0.2, e.w > 0 ? e.w : (e.inComfort ? 0.5 : 0))
+    if (e.excludedFromRecommend) continue
+    const inRecList = e.inLove || e.inCustom || e.inCollected
+    if (!inRecList && !e.downloaded && !e.qualifiedHistory) continue
+    const w = e.w > 0 ? e.w : (e.inComfort ? 0.35 : 0)
     if (w <= 0) continue
     const lang = detectSongLanguage(e.song)
     if (lang) addBucket(lang, w)
@@ -764,9 +1033,9 @@ const buildLocalTasteSignals = (profile: UserProfile) => {
     }
   }
 
-  // 3. 歌单名称命中风格/语种/年代关键词
+  // 3. 歌单名称命中风格/语种/年代关键词（跳过标记了 excludeRecommend 的歌单）
   for (const l of load<any[]>('lists', []) ?? []) {
-    if (!l?.name || l.id === 'love') continue
+    if (!l?.name || l.id === 'love' || l.excludeRecommend === true) continue
     const weight = Math.log1p(Math.max(1, l.songs?.length ?? 1)) * 1.4
     for (const bid of matchBucketsFromText(l.name)) addBucket(bid, weight)
   }
@@ -780,7 +1049,7 @@ const buildLocalTasteSignals = (profile: UserProfile) => {
 }
 
 const tasteSignature = (profile: UserProfile): string =>
-  `${Math.floor(profile.libraryKeys.size / 15)}_${Math.floor(profile.seeds.length / 20)}_${profile.topArtists.slice(0, 5).map(a => a[0]).join(',')}`
+  `${Math.floor(profile.recLibraryCount / 5)}_${Math.floor(profile.libraryKeys.size / 15)}_${Math.floor(profile.seeds.length / 20)}_${profile.topArtists.slice(0, 5).map(a => a[0]).join(',')}`
 
 let tastePending: Promise<TasteFingerprint> | null = null
 
@@ -813,7 +1082,7 @@ const getTasteFingerprint = async(profile: UserProfile, localOnly = false): Prom
   if (!tastePending) {
     tastePending = (async() => {
       try {
-        const sample = sampleStratifiedSeeds(profile, 7)
+        const sample = sampleStratifiedSeeds(profile, 7, undefined, getRecMemory())
         const plLists = await mapLimit(sample, 2, async s => ({
           w: s.w,
           playlists: await wySimiPlaylists(s.song).catch(() => []),
@@ -941,7 +1210,7 @@ export const comfortStream = (opts: StreamOptions = {}): StreamResult => {
     chosen = chosen.concat(arrangeWithArtistSpacing(fallback, need, 4))
   }
 
-  const songs = chosen.map(c => ({ ...c.song, _comfort: 1, _reason: c.reason }))
+  const songs = chosen.map(c => ({ ...stripPop(c.song), _comfort: 1, _reason: c.reason }))
   return { mode: 'comfort', songs, poolSize: pool.length }
 }
 
@@ -956,13 +1225,14 @@ const pickForgottenFavorites = (
   if (wantCount <= 0) return []
   const now = Date.now()
   const eligible = profile.entries.filter(e => {
+    if (e.excludedFromRecommend) return false
     if (!(e.inLove || e.inCustom || e.inCollected)) return false
     if (excludeIds.has(e.song.id) || excludeKeys.has(e.key)) return false
     for (const id of e.ids) if (excludeIds.has(id)) return false
     if (e.skipStreak > 0 || (e.lastSkip > 0 && now - e.lastSkip < 14 * DAY)) return false
     if (e.skips > e.done + 1 && e.skips >= 2) return false
     // 要求高喜爱度：我喜欢 / 完播 ≥ 2 / 自建歌单
-    if (!(e.inLove || e.done >= 2 || e.baseLib >= 1.8)) return false
+    if (!(e.inLove || e.done >= 2 || e.baseLib >= 2.4)) return false
     // 至少 7 天没听过（未播过的收藏爱歌也可重温）
     if (e.last > 0 && now - e.last < 7 * DAY) return false
     return true
@@ -984,7 +1254,7 @@ const pickForgottenFavorites = (
     const artist = cleanSingerName(mainSinger(item.song))
     if (artist && usedArtists.has(artist)) continue
     if (artist) usedArtists.add(artist)
-    out.push({ ...item.song, _rec: 1, _revisit: 1, _reason: item.reason })
+    out.push({ ...stripPop(item.song), _rec: 1, _revisit: 1, _reason: item.reason })
     if (out.length >= wantCount) break
   }
   return out
@@ -1020,13 +1290,16 @@ const coldStartRecommend = async(
   const picks = ['lang_zh', 'lang_en', 'genre_indie', 'genre_folk', 'genre_rock']
     .map(id => BUCKET_MAP.get(id)!)
     .filter(Boolean)
-  const lists = await mapLimit(picks.slice(0, 3), 3, b => fetchBucketCandidates(b, profile.preferredSources, 1).catch(() => []))
-  let raw = lists.flat()
+  const lists = await mapLimit(picks.slice(0, 3), 3, async b => ({
+    bucketId: b.id,
+    tracks: await fetchBucketCandidates(b, profile.preferredSources, 1).catch(() => []),
+  }))
+  let raw: Array<{ song: any, bucketId?: string }> = lists.flatMap(g => g.tracks.map(song => ({ song, bucketId: g.bucketId })))
   // 绝对兜底（仅当精品/分类全部超时时才碰综合热榜）
   if (raw.length < count) {
     const boards = ['wy__2884035', 'tx__26', 'wy__3778678', 'kw__16']
     const bLists = await Promise.all(boards.map(id => boardDetail(id).then(r => r.list).catch(() => [])))
-    raw = raw.concat(bLists.flat())
+    raw = raw.concat(bLists.flat().map(song => ({ song })))
   }
   const seen = new Set<string>(excludeKeys)
   const perArtist = new Map<string, number>()
@@ -1036,7 +1309,8 @@ const coldStartRecommend = async(
     const j = Math.floor(Math.random() * (i + 1))
     ;[raw[i], raw[j]] = [raw[j], raw[i]]
   }
-  for (const s of raw) {
+  for (const item of raw) {
+    const s = item.song
     if (!s?.id || excludeIds.has(s.id) || profile.dislikedIds.has(s.id)) continue
     const k = nameKey(s)
     if (!k || seen.has(k) || profile.dislikedKeys.has(k) || profile.removedIds.has(s.id)) continue
@@ -1046,7 +1320,13 @@ const coldStartRecommend = async(
     if (a && (perArtist.get(a) ?? 0) >= 1) continue
     seen.add(k)
     if (a) perArtist.set(a, (perArtist.get(a) ?? 0) + 1)
-    out.push({ ...s, _rec: 1, _reason: '精选推荐' })
+    const bSet = new Set<string>()
+    if (item.bucketId) bSet.add(item.bucketId)
+    const meta = getHarvestedTxMeta(k)
+    if (meta) for (const b of mapTxMetaToBuckets(meta)) bSet.add(b)
+    const lang = detectSongLanguage(s)
+    if (lang) bSet.add(lang)
+    out.push({ ...stripPop(s), _rec: 1, _reason: '精选推荐', _channel: 'tag', _bucketIds: pickTopBucketIds(bSet, 4) })
     if (out.length >= count) break
   }
   return out
@@ -1090,12 +1370,19 @@ interface CandidateAcc {
   channel: 'sim' | 'co' | 'artist' | 'tag'
   coHits: number
   playlistId?: string
+  seedKeys: Set<string>
+  channels: Set<string>
+  platforms: Set<string>
+  primarySeedKey?: string
+  bucketIds: Set<string>
+  pop?: number
 }
 
 export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamResult> => {
   const count = Math.max(1, Math.min(40, opts.count ?? 20))
   const profile = buildProfile()
   const recMem = getRecMemory()
+  const now = Date.now()
 
   const excludeIds = new Set<string>(opts.excludeIds ?? [])
   const excludeKeys = new Set<string>()
@@ -1116,8 +1403,8 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   }
   const newTarget = Math.max(1, count - forgotten.length)
 
-  // 2. 分层抽取种子（含显式种子）
-  const seeds = sampleStratifiedSeeds(profile, count >= 25 ? 10 : 8, opts.seeds)
+  // 2. 分层抽取种子（含显式种子 + negSeeds 降权）
+  const seeds = sampleStratifiedSeeds(profile, count >= 25 ? 10 : 8, opts.seeds, recMem)
   if (!seeds.length) {
     const coldSongs = await coldStartRecommend(newTarget, profile, excludeIds, excludeKeys)
     const combined = interleaveNewAndForgotten(coldSongs, forgotten, count)
@@ -1128,7 +1415,9 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   const maxSeedW = Math.max(1e-6, ...seeds.map(s => s.w))
   const seedKeys = new Set(seeds.map(s => nameKey(s.song)))
   const fingerprintPromise = getTasteFingerprint(profile)
-  const negPromise = negativeScores()
+  // 优先使用已持久化的 negNeighbors 免反复联网；仅当尚无持久化邻居缓存时回退实时拉取
+  const hasPersistedNegNeighbors = Object.keys(recMem.negNeighbors ?? {}).length > 0
+  const negPromise = hasPersistedNegNeighbors ? Promise.resolve(new Map<string, number>()) : negativeScores()
 
   // ===== 四路混合召回 =====
 
@@ -1137,13 +1426,13 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     const txSeeds = seeds.slice(0, 7)
     const wySeeds = seeds.slice(0, 5)
     const [txGroups, wyGroups] = await Promise.all([
-      mapLimit(txSeeds, 4, async s => ({ seed: s, list: await txSimilar(s.song).catch(() => []) })),
-      mapLimit(wySeeds, 2, async s => ({ seed: s, list: await wySimilar(s.song).catch(() => []) })),
+      mapLimit(txSeeds, 4, async s => ({ seed: s, platform: 'tx' as const, list: await txSimilar(s.song).catch(() => []) })),
+      mapLimit(wySeeds, 2, async s => ({ seed: s, platform: 'wy' as const, list: await wySimilar(s.song).catch(() => []) })),
     ])
     return [...txGroups, ...wyGroups]
   })()
 
-  // 通道 2（~35%）：歌单共现协同过滤（网易云 simiPlaylist + 必要时跨平台歌单搜索）
+  // 通道 2（~35%）：歌单共现协同过滤（优先多种子命中 + 15<=trackCount<=250 高纯度歌单 + negPlaylists 降权）
   const ch2Promise = (async() => {
     const cfSeeds = seeds.slice(0, 5)
     const plGroups = await mapLimit(cfSeeds, 2, async s => ({
@@ -1151,7 +1440,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
       playlists: await wySimiPlaylists(s.song).catch(() => []),
     }))
 
-    // 按歌单聚合命中的不同种子数与权重
+    // 按歌单聚合命中的不同种子数、权重与歌单标签桶
     const plMap = new Map<string, {
       id: string
       source: string
@@ -1160,17 +1449,36 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
       trackCount: number
       seedWeight: number
       anchorSeed: any
-      matchedSeeds: number
+      anchorSeedW: number
+      matchedSeedKeys: Set<string>
+      bucketIds: Set<string>
     }>()
     for (const { seed, playlists } of plGroups) {
+      const sk = nameKey(seed.song)
       for (const pl of playlists) {
         if (!pl.id || isNoiseTag(pl.name) || (pl.tags.length && pl.tags.some(isNoiseTag))) continue
         if (pl.trackCount > 0 && pl.trackCount < 10) continue
         const cur = plMap.get(pl.id)
         if (cur) {
-          cur.seedWeight += seed.w
-          cur.matchedSeeds++
+          if (!cur.matchedSeedKeys.has(sk)) {
+            cur.matchedSeedKeys.add(sk)
+            cur.seedWeight += seed.w
+          }
+          if (seed.w > cur.anchorSeedW) {
+            cur.anchorSeed = seed.song
+            cur.anchorSeedW = seed.w
+          }
+          for (const tag of pl.tags) {
+            for (const bid of matchBucketsFromTag(tag)) cur.bucketIds.add(bid)
+          }
         } else {
+          const bSet = new Set<string>()
+          for (const tag of pl.tags) {
+            for (const bid of matchBucketsFromTag(tag)) bSet.add(bid)
+          }
+          if (!bSet.size) {
+            for (const bid of matchBucketsFromText(pl.name)) bSet.add(bid)
+          }
           plMap.set(pl.id, {
             id: pl.id,
             source: 'wy',
@@ -1179,7 +1487,9 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
             trackCount: pl.trackCount || 60,
             seedWeight: seed.w,
             anchorSeed: seed.song,
-            matchedSeeds: 1,
+            anchorSeedW: seed.w,
+            matchedSeedKeys: new Set([sk]),
+            bucketIds: bSet,
           })
         }
       }
@@ -1187,24 +1497,59 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
 
     const pickedPls = [...plMap.values()]
       .sort((a, b) => {
-        const sc = (x: typeof a) =>
-          (x.matchedSeeds >= 2 ? 2.2 : 1.0) *
-          (x.seedWeight / maxSeedW) *
-          Math.log1p(Math.max(100, x.playCount)) /
-          Math.log2(Math.max(16, x.trackCount)) *
-          (x.trackCount > 600 ? 0.5 : 1.0)
+        const sc = (x: typeof a) => {
+          const matchedSeeds = x.matchedSeedKeys.size
+          const purityFactor = x.trackCount >= 15 && x.trackCount <= 250
+            ? 1.4
+            : (x.trackCount > 600 ? 0.35 : (x.trackCount > 250 ? 0.72 : 0.8))
+          const multiSeedFactor = matchedSeeds >= 2 ? (2.4 + Math.min(1.2, (matchedSeeds - 2) * 0.5)) : 1.0
+          const effNegPl = effectiveNegWeight(recMem.negPlaylists, `wy_${x.id}`, NEG_PLAYLIST_HALF_LIFE, now)
+          const negPlMult = effNegPl > 0 ? Math.pow(0.45, effNegPl) : 1.0
+          let negBucketSum = 0
+          for (const bid of x.bucketIds) {
+            if (bid !== 'genre_pop' && bid !== 'lang_zh') {
+              negBucketSum += effectiveNegWeight(recMem.negBuckets, bid, NEG_BUCKET_HALF_LIFE, now)
+            }
+          }
+          const negBucketMult = negBucketSum > 0 ? Math.max(0.25, Math.pow(0.72, negBucketSum)) : 1.0
+          return multiSeedFactor *
+            purityFactor *
+            (x.seedWeight / maxSeedW) *
+            Math.log1p(Math.max(100, x.playCount)) /
+            Math.log2(Math.max(16, x.trackCount)) *
+            negPlMult *
+            negBucketMult
+        }
         return sc(b) - sc(a)
       })
       .slice(0, 6)
 
-    const fetched: Array<{ plId: string, anchorSeed: any, weight: number, trackCount: number, tracks: any[] }> = []
-    const wyFetched = await mapLimit(pickedPls, 2, async pl => ({
-      plId: `wy_${pl.id}`,
-      anchorSeed: pl.anchorSeed,
-      weight: (pl.seedWeight / maxSeedW) * (pl.matchedSeeds >= 2 ? 1.4 : 1.0),
-      trackCount: pl.trackCount,
-      tracks: await fetchWyPlaylistTracks(pl.id, 80).catch(() => []),
-    }))
+    const fetched: Array<{
+      plId: string
+      source: string
+      anchorSeed: any
+      anchorSeedKey: string
+      weight: number
+      trackCount: number
+      bucketIds: string[]
+      tracks: any[]
+    }> = []
+    const wyFetched = await mapLimit(pickedPls, 2, async pl => {
+      const plId = `wy_${pl.id}`
+      const effNegPl = effectiveNegWeight(recMem.negPlaylists, plId, NEG_PLAYLIST_HALF_LIFE, now)
+      const negPlMult = effNegPl > 0 ? Math.pow(0.45, effNegPl) : 1.0
+      const purityBoost = pl.trackCount >= 15 && pl.trackCount <= 250 ? 1.15 : 1.0
+      return {
+        plId,
+        source: 'wy',
+        anchorSeed: pl.anchorSeed,
+        anchorSeedKey: nameKey(pl.anchorSeed),
+        weight: (pl.seedWeight / maxSeedW) * (pl.matchedSeedKeys.size >= 2 ? 1.45 : 1.0) * purityBoost * negPlMult,
+        trackCount: pl.trackCount,
+        bucketIds: [...pl.bucketIds],
+        tracks: await fetchWyPlaylistTracks(pl.id, 80).catch(() => []),
+      }
+    })
     fetched.push(...wyFetched.filter(x => x.tracks.length > 0))
 
     // 若网易云共现歌单偏少（例如周杰伦等非网易版权曲库），用酷我/QQ 歌单搜索做跨平台协同过滤补足
@@ -1212,16 +1557,30 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
       const a1 = profile.topArtists[0][0]
       const a2 = profile.topArtists[1]?.[0] ?? ''
       const query = a2 ? `${a1} ${a2}` : `${a1} 精选`
-      const extraPls = await searchCoOccurrencePlaylists(query, profile.preferredSources, 2)
-      const extraFetched = await mapLimit(extraPls, 2, async pl => ({
-        plId: `${pl.source}_${pl.id}`,
-        anchorSeed: seeds[0].song,
-        weight: 0.9,
-        trackCount: pl.total || 60,
-        tracks: pl.source === 'wy'
-          ? await fetchWyPlaylistTracks(pl.id, 80).catch(() => [])
-          : await songListDetail(pl.source, pl.id, 80).then(r => r.list).catch(() => []),
-      }))
+      const extraPls = (await searchCoOccurrencePlaylists(query, profile.preferredSources, 4))
+        .sort((a, b) => {
+          const sa = (a.total >= 15 && a.total <= 250 ? 1.3 : 0.85) * Math.pow(0.45, effectiveNegWeight(recMem.negPlaylists, `${a.source}_${a.id}`, NEG_PLAYLIST_HALF_LIFE, now))
+          const sb = (b.total >= 15 && b.total <= 250 ? 1.3 : 0.85) * Math.pow(0.45, effectiveNegWeight(recMem.negPlaylists, `${b.source}_${b.id}`, NEG_PLAYLIST_HALF_LIFE, now))
+          return sb - sa
+        })
+        .slice(0, 2)
+      const extraFetched = await mapLimit(extraPls, 2, async pl => {
+        const plId = `${pl.source}_${pl.id}`
+        const effNegPl = effectiveNegWeight(recMem.negPlaylists, plId, NEG_PLAYLIST_HALF_LIFE, now)
+        const negPlMult = effNegPl > 0 ? Math.pow(0.45, effNegPl) : 1.0
+        return {
+          plId,
+          source: pl.source,
+          anchorSeed: seeds[0].song,
+          anchorSeedKey: nameKey(seeds[0].song),
+          weight: 0.9 * negPlMult,
+          trackCount: pl.total || 60,
+          bucketIds: matchBucketsFromText(pl.name),
+          tracks: pl.source === 'wy'
+            ? await fetchWyPlaylistTracks(pl.id, 80).catch(() => [])
+            : await songListDetail(pl.source, pl.id, 80).then(r => r.list).catch(() => []),
+        }
+      })
       fetched.push(...extraFetched.filter(x => x.tracks.length > 0))
     }
     return fetched
@@ -1231,15 +1590,19 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   const ch3Promise = (async() => {
     const artistPool = profile.topArtists.slice(0, 14)
     if (!artistPool.length) return []
-    // 随机带权挑 2~3 位歌手，避免每次都只查第 1 名
+    // 随机带权挑 2~3 位歌手，避免每次都只查第 1 名，并避开高负权歌手
     const pool = [...artistPool]
     const chosen: Array<[string, number]> = []
     while (pool.length && chosen.length < 3) {
-      const total = pool.reduce((s, x) => s + Math.sqrt(Math.max(0.1, x[1])), 0)
+      const weights = pool.map(x => {
+        const effNeg = effectiveNegWeight(recMem.negSingers, cleanSingerName(x[0]), NEG_SINGER_HALF_LIFE, now)
+        return Math.sqrt(Math.max(0.1, x[1])) * Math.pow(0.55, effNeg)
+      })
+      const total = weights.reduce((s, w) => s + w, 0)
       let r = Math.random() * total
       let idx = 0
       for (; idx < pool.length - 1; idx++) {
-        r -= Math.sqrt(Math.max(0.1, pool[idx][1]))
+        r -= weights[idx]
         if (r <= 0) break
       }
       chosen.push(pool.splice(idx, 1)[0])
@@ -1252,16 +1615,22 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     }))
   })()
 
-  // 通道 4（~10%）：同口味精品歌单保鲜（也作为候选偏少时的干净补充，替代热歌榜兜底）
+  // 通道 4（<=10%，最多 2 首）：仅当非 genre_pop 细分曲风占比 >= 0.15 且未处高负权时才抓取，否则返回空让名额给通道 1/2/3
   const ch4Promise = (async() => {
     const fp = await fingerprintPromise
-    const topGenre = Object.entries(fp.genreDist)
-      .filter(([id]) => id !== 'genre_pop')
-      .sort((a, b) => b[1] - a[1])[0]?.[0]
-    const topLang = Object.entries(fp.languageDist).sort((a, b) => b[1] - a[1])[0]?.[0]
-    const bucket = (topGenre && BUCKET_MAP.get(topGenre))
-      || (topLang && BUCKET_MAP.get(topLang))
-      || BUCKET_MAP.get('genre_indie')!
+    const qualified = Object.entries(fp.genreDist)
+      .filter(([id, share]) => {
+        if (id === 'genre_pop' || share < 0.15 || !BUCKET_MAP.has(id)) return false
+        const recentDislike = recMem.dislikedBuckets?.[id]
+        if (recentDislike && now - recentDislike < DISLIKED_BUCKET_COOLDOWN) return false
+        const effNeg = effectiveNegWeight(recMem.negBuckets, id, NEG_BUCKET_HALF_LIFE, now)
+        if (effNeg >= 0.8) return false
+        return true
+      })
+      .sort((a, b) => b[1] - a[1])
+    const topGenre = qualified[0]?.[0]
+    if (!topGenre) return { bucket: null as TaxonomyBucket | null, tracks: [] as any[] }
+    const bucket = BUCKET_MAP.get(topGenre)!
     const pageHint = 1 + Math.floor(Math.random() * 3)
     const tracks = await fetchBucketCandidates(bucket, profile.preferredSources, pageHint).catch(() => [])
     return { bucket, tracks }
@@ -1295,54 +1664,109 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     return false
   }
 
+  const collectSongBuckets = (song: any, key: string, target: Set<string>, extraBuckets?: string[]) => {
+    if (extraBuckets) {
+      for (const bid of extraBuckets) if (BUCKET_MAP.has(bid)) target.add(bid)
+    }
+    const meta = getHarvestedTxMeta(key)
+    if (meta) {
+      for (const bid of mapTxMetaToBuckets(meta)) if (BUCKET_MAP.has(bid)) target.add(bid)
+    }
+    const lang = detectSongLanguage(song)
+    if (lang && BUCKET_MAP.has(lang)) target.add(lang)
+  }
+
   const addCand = (
     song: any,
     part: number,
     reason: string,
     channel: CandidateAcc['channel'],
-    isCoHit = false,
-    playlistId?: string,
+    metaOpts: {
+      isCoHit?: boolean
+      playlistId?: string
+      seedKey?: string
+      platform?: string
+      extraBuckets?: string[]
+    } = {},
   ) => {
     const key = nameKey(song)
     if (isHardExcluded(song, key)) return
     const targetMap = recentShown[key] ? softShownFallback : cands
     const cur = targetMap.get(key)
+    const pop = typeof song._pop === 'number' && Number.isFinite(song._pop) && song._pop > 0 ? song._pop : undefined
+    const platform = metaOpts.platform || song.source
     if (cur) {
       cur.score += part
-      if (isCoHit) cur.coHits++
+      if (metaOpts.isCoHit) cur.coHits++
+      cur.channels.add(channel)
+      if (platform) cur.platforms.add(platform)
+      if (metaOpts.seedKey) cur.seedKeys.add(metaOpts.seedKey)
+      collectSongBuckets(song, key, cur.bucketIds, metaOpts.extraBuckets)
+      if (pop !== undefined) cur.pop = cur.pop !== undefined ? Math.max(cur.pop, pop) : pop
       if (part > cur.bestPart) {
         cur.bestPart = part
         cur.reason = reason
         cur.channel = channel
-        cur.playlistId = playlistId
+        if (metaOpts.playlistId) cur.playlistId = metaOpts.playlistId
+        if (metaOpts.seedKey) cur.primarySeedKey = metaOpts.seedKey
+      } else {
+        if (!cur.primarySeedKey && metaOpts.seedKey) cur.primarySeedKey = metaOpts.seedKey
+        if (!cur.playlistId && metaOpts.playlistId) cur.playlistId = metaOpts.playlistId
       }
       // 跨平台同曲保留本机可播放评分更高的版本
       if ((profile.sourceScores[song.source] ?? 0.5) > (profile.sourceScores[cur.song.source] ?? 0.5) + 0.05) {
         cur.song = song
       }
     } else {
-      targetMap.set(key, { song, score: part, bestPart: part, reason, channel, coHits: isCoHit ? 1 : 0, playlistId })
+      const bSet = new Set<string>()
+      collectSongBuckets(song, key, bSet, metaOpts.extraBuckets)
+      const sKeys = new Set<string>()
+      if (metaOpts.seedKey) sKeys.add(metaOpts.seedKey)
+      const plats = new Set<string>()
+      if (platform) plats.add(platform)
+      targetMap.set(key, {
+        song,
+        score: part,
+        bestPart: part,
+        reason,
+        channel,
+        coHits: metaOpts.isCoHit ? 1 : 0,
+        playlistId: metaOpts.playlistId,
+        seedKeys: sKeys,
+        channels: new Set([channel]),
+        platforms: plats,
+        primarySeedKey: metaOpts.seedKey,
+        bucketIds: bSet,
+        pop,
+      })
     }
   }
 
   // 注入通道 1：双平台单曲相似（权重 ~0.40）
   for (const g of ch1Groups) {
     const sw = g.seed.w / maxSeedW
+    const sk = nameKey(g.seed.song)
     const reason = g.seed.searched ? `因为你搜过并常听《${g.seed.song.name}》` : `与《${g.seed.song.name}》听感相近`
     g.list.forEach((song, rank) => {
       const part = 0.44 * sw / (1 + rank / 8)
-      addCand(song, part, reason, 'sim')
+      addCand(song, part, reason, 'sim', { seedKey: sk, platform: g.platform })
     })
   }
 
-  // 注入通道 2：歌单共现协同过滤（权重 ~0.35，跨多歌单共现才爆发高分，抑制单张大杂烩歌单刷屏）
+  // 注入通道 2：歌单共现协同过滤（权重 ~0.35，跨多歌单共现才爆发高分，附带歌单标签桶）
   for (const pl of ch2Playlists) {
     const idf = 1 / Math.log2(Math.max(8, pl.trackCount))
     const reason = `常和《${pl.anchorSeed.name}》出现在同一歌单`
     pl.tracks.forEach((song, rank) => {
       const posFactor = 1 / (1 + rank / 40)
       const part = 0.34 * pl.weight * idf * 2.2 * posFactor
-      addCand(song, part, reason, 'co', true, pl.plId)
+      addCand(song, part, reason, 'co', {
+        isCoHit: true,
+        playlistId: pl.plId,
+        seedKey: pl.anchorSeedKey,
+        platform: pl.source,
+        extraBuckets: pl.bucketIds,
+      })
     })
   }
 
@@ -1351,97 +1775,214 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     const reason = `你喜欢的歌手 ${g.artistName} 的其他作品`
     g.tracks.forEach((song, rank) => {
       const part = 0.22 * g.normW / (1 + rank / 10)
-      addCand(song, part, reason, 'artist')
+      addCand(song, part, reason, 'artist', { platform: song.source })
     })
   }
 
-  // 注入通道 4：同口味精品歌单保鲜（权重 ~0.10）
-  if (ch4Curated.tracks.length) {
+  // 注入通道 4：同口味高占比细分曲风精品歌单保鲜（仅当存在 >=15% 非流行曲风时触发）
+  if (ch4Curated.bucket && ch4Curated.tracks.length) {
     const reason = `符合你的「${ch4Curated.bucket.label}」口味`
     ch4Curated.tracks.forEach((song, rank) => {
       const part = 0.16 / (1 + rank / 15)
-      addCand(song, part, reason, 'tag')
+      addCand(song, part, reason, 'tag', { platform: song.source, extraBuckets: [ch4Curated.bucket!.id] })
     })
   }
 
-  // 最终打分（共现多歌单加成 + 语种一致度 + 可播平台倾向 + 温和歌手亲和 + 负反馈惩罚 + 适度抖动）
+  // 最终打分（多路交叉共识 + 隐性翻唱过滤 + 低热降权 + 品味对齐 + 四层负向画像消费）
   const maxArtistW = Math.max(1, ...profile.artists.values())
+  const highAffinityArtists = new Set<string>(
+    profile.topArtists.slice(0, 20).map(([n]) => cleanSingerName(n)).filter(Boolean),
+  )
+  const isHighAffinitySinger = (singer: any): boolean =>
+    singersOf(singer).some(n => {
+      const cn = cleanSingerName(n)
+      if (!cn) return false
+      if (highAffinityArtists.has(cn)) return true
+      return (profile.artists.get(n) ?? 0) >= 2.0
+    })
+
   const hasLangProfile = Object.keys(fingerprint.languageDist).length > 0
+  const hasGenreProfile = Object.keys(fingerprint.genreDist).length > 0
+  const hasEraProfile = Object.keys(fingerprint.eraDist).length > 0
+
   const finalizeMap = (map: Map<string, CandidateAcc>) => {
+    // 收集高置信候选的 cleanTitle -> singers，辅助识别未标注翻唱
+    const highConfTitleSingers = new Map<string, Set<string>>()
     for (const c of map.values()) {
-      if (c.coHits >= 2) c.score *= 1 + Math.min(0.95, (c.coHits - 1) * 0.45)
-      // 单歌单共现若与用户主力语种完全不沾边（例如中文民谣歌单里夹带欧美热歌），温和降权
+      const ct = cleanTitle(c.song.name)
+      if (ct.length < 2 || !c.song.singer) continue
+      const isHighConf = c.seedKeys.size >= 2 || c.channels.size >= 2 || c.platforms.size >= 2 || (c.pop ?? 0) >= 70 || isHighAffinitySinger(c.song.singer)
+      if (!isHighConf) continue
+      let sset = highConfTitleSingers.get(ct)
+      if (!sset) highConfTitleSingers.set(ct, sset = new Set())
+      sset.add(String(c.song.singer))
+    }
+
+    const out: CandidateAcc[] = []
+    for (const c of map.values()) {
+      const key = nameKey(c.song)
+      const ct = cleanTitle(c.song.name)
+      const highAff = isHighAffinitySinger(c.song.singer)
+
+      // 1. 隐性翻唱过滤（同名异歌手检测）
+      if (ct.length >= 2 && !highAff) {
+        const libSingers = profile.libraryTitleSingers.get(ct)
+        if (libSingers && libSingers.size > 0) {
+          const overlapsLib = [...libSingers].some(ls => singersOverlap(c.song.singer, ls))
+          if (!overlapsLib) {
+            if (ct.length >= 3 && c.seedKeys.size <= 1 && c.channels.size <= 1 && (c.pop ?? 0) < 80) {
+              continue
+            }
+            c.score *= 0.2
+          }
+        } else if (c.seedKeys.size <= 1 && c.channels.size <= 1 && c.platforms.size <= 1 && (c.pop ?? 0) < 70) {
+          const hcSingers = highConfTitleSingers.get(ct)
+          if (hcSingers && hcSingers.size > 0 && ![...hcSingers].some(hs => singersOverlap(c.song.singer, hs))) {
+            c.score *= 0.2
+          }
+        }
+      }
+
+      // 2. 多路交叉共识乘数 + 共现加成
+      if (c.seedKeys.size >= 2) {
+        c.score *= 1 + Math.min(1.4, (c.seedKeys.size - 1) * 0.65)
+      }
+      if (c.channels.size >= 2 || c.platforms.size >= 2) {
+        c.score *= 1.4
+      }
+      if (c.coHits >= 2) {
+        c.score *= 1 + Math.min(0.95, (c.coHits - 1) * 0.45)
+      }
+
+      // 3. 单通道单种子低热杂曲降权（网易云 _pop > 0 && _pop < 25）
+      if (c.channels.size <= 1 && c.seedKeys.size <= 1 && typeof c.pop === 'number' && c.pop > 0 && c.pop < 25) {
+        c.score *= 0.65
+      }
+
+      // 4. 元数据与用户口味指纹一致度（语种 / 细分曲风 / 年代）
       if (hasLangProfile) {
-        const lang = detectSongLanguage(c.song)
+        const langBuckets = [...c.bucketIds].filter(id => BUCKET_MAP.get(id)?.dim === 'language')
+        const lang = langBuckets[0] ?? detectSongLanguage(c.song)
         if (lang) {
           const share = fingerprint.languageDist[lang] ?? 0
           if (share >= 0.15) c.score += 0.08 * share
           else if (share < 0.02 && c.channel === 'co' && c.coHits <= 1) c.score *= 0.55
+          else if (share < 0.02 && c.channels.size <= 1 && c.seedKeys.size <= 1) c.score *= 0.8
         }
       }
+      if (hasGenreProfile) {
+        const specificGenres = [...c.bucketIds].filter(id => id !== 'genre_pop' && BUCKET_MAP.get(id)?.dim === 'genre')
+        if (specificGenres.length) {
+          const bestShare = Math.max(...specificGenres.map(id => fingerprint.genreDist[id] ?? 0))
+          if (bestShare >= 0.15) c.score *= 1 + Math.min(0.22, bestShare * 0.35)
+          else if (bestShare < 0.03 && c.channels.size <= 1 && c.seedKeys.size <= 1) c.score *= 0.72
+        }
+      }
+      if (hasEraProfile) {
+        const eras = [...c.bucketIds].filter(id => BUCKET_MAP.get(id)?.dim === 'era')
+        if (eras.length) {
+          const bestEra = Math.max(...eras.map(id => fingerprint.eraDist[id] ?? 0))
+          if (bestEra >= 0.15) c.score += 0.05 * bestEra
+        }
+      }
+
+      // 5. 温和歌手亲和 + 可播平台倾向 + 轻微抖动
       const affs = singersOf(c.song.singer).map(n => profile.artists.get(n) ?? 0)
       const maxAff = affs.length ? Math.max(...affs) : 0
       const affNorm = Math.max(0, maxAff) / maxArtistW
       const playability = profile.sourceScores[c.song.source] ?? 0.5
-      c.score += 0.12 * affNorm + 0.10 * playability + Math.random() * 0.10
-      c.score -= negative.get(nameKey(c.song)) ?? 0
+      c.score += 0.12 * affNorm + 0.10 * playability + Math.random() * 0.08
+
+      // 6. 四层负向画像消费（negBuckets / negSingers / negNeighbors + 兼容原 negativeScores）
+      let totalEffBucketW = 0
+      for (const bid of c.bucketIds) {
+        totalEffBucketW += effectiveNegWeight(recMem.negBuckets, bid, NEG_BUCKET_HALF_LIFE, now)
+      }
+      if (totalEffBucketW > 0) {
+        c.score *= Math.max(0.12, Math.pow(0.68, totalEffBucketW))
+      }
+
+      const effNegSingerW = singersOf(c.song.singer).reduce(
+        (m, n) => Math.max(m, effectiveNegWeight(recMem.negSingers, cleanSingerName(n), NEG_SINGER_HALF_LIFE, now)),
+        0,
+      )
+      if (effNegSingerW > 0) {
+        c.score *= Math.pow(0.55, effNegSingerW)
+      }
+
+      const effNegNeighborW = effectiveNegWeight(recMem.negNeighbors, key, NEG_NEIGHBOR_HALF_LIFE, now)
+      c.score -= (negative.get(key) ?? 0) + effNegNeighborW * 0.65
+
       if (affs.length && maxAff < 0) c.score *= 0.35
+      out.push(c)
     }
-    return [...map.values()].sort((a, b) => b.score - a.score)
+    return out.sort((a, b) => b.score - a.score)
   }
 
   const primarySorted = finalizeMap(cands)
   const fallbackSorted = finalizeMap(softShownFallback)
 
-  // 按四通道配额 + 单歌单上限 + 严格歌手上限选出 newTarget 首新歌
-  const pickedNew: Array<{ song: any, reason: string }> = []
+  // 按四通道配额 + 单歌单上限 + 单种子硬上限 + 严格歌手上限选出 newTarget 首新歌
+  const pickedNew: CandidateAcc[] = []
   const pickedKeys = new Set<string>()
   const artistCounts = new Map<string, number>()
+  const seedCounts = new Map<string, number>()
   const playlistCounts = new Map<string, number>()
   const channelCounts: Record<CandidateAcc['channel'], number> = { sim: 0, co: 0, artist: 0, tag: 0 }
-  const simChanCap = Math.max(4, Math.ceil(newTarget * 0.48))
-  const coChanCap = Math.max(3, Math.ceil(newTarget * 0.38))
-  const artistChanCap = Math.max(2, Math.ceil(newTarget * 0.22))
-  const tagChanCap = Math.max(2, Math.ceil(newTarget * 0.18))
+  const tagChanCap = ch4Curated.tracks.length ? Math.min(2, Math.floor(newTarget * 0.10)) : 0
+  const simChanCap = Math.max(4, Math.ceil(newTarget * (tagChanCap === 0 ? 0.54 : 0.50)))
+  const coChanCap = Math.max(3, Math.ceil(newTarget * (tagChanCap === 0 ? 0.42 : 0.38)))
+  const artistChanCap = Math.max(2, Math.ceil(newTarget * 0.24))
 
-  const fillFrom = (list: CandidateAcc[], perArtistLimit: number, enforceChannelCap: boolean) => {
+  const fillFrom = (list: CandidateAcc[], perArtistLimit: number, perSeedLimit: number, enforceChannelCap: boolean) => {
     for (const c of list) {
       if (pickedNew.length >= newTarget) break
       const k = nameKey(c.song)
       if (pickedKeys.has(k)) continue
       const a = cleanSingerName(mainSinger(c.song))
       if (a && (artistCounts.get(a) ?? 0) >= perArtistLimit) continue
+      if (c.primarySeedKey && (seedCounts.get(c.primarySeedKey) ?? 0) >= perSeedLimit) continue
+      // 通道 4 配额为硬上限（<=10% 且最多 2 首），所有轮次严格遵守
+      if (c.channel === 'tag' && channelCounts.tag >= tagChanCap) continue
       if (enforceChannelCap) {
         if (c.channel === 'sim' && channelCounts.sim >= simChanCap) continue
         if (c.channel === 'co' && channelCounts.co >= coChanCap) continue
         if (c.channel === 'artist' && channelCounts.artist >= artistChanCap) continue
-        if (c.channel === 'tag' && channelCounts.tag >= tagChanCap) continue
         if (c.playlistId && (playlistCounts.get(c.playlistId) ?? 0) >= 3) continue
       }
       pickedKeys.add(k)
       if (a) artistCounts.set(a, (artistCounts.get(a) ?? 0) + 1)
+      if (c.primarySeedKey) seedCounts.set(c.primarySeedKey, (seedCounts.get(c.primarySeedKey) ?? 0) + 1)
       if (c.playlistId) playlistCounts.set(c.playlistId, (playlistCounts.get(c.playlistId) ?? 0) + 1)
       channelCounts[c.channel]++
-      pickedNew.push({ song: c.song, reason: c.reason })
+      pickedNew.push(c)
     }
   }
 
-  // 第一轮：优先未曝光新歌，每歌手最多 1 首 + 渠道均衡
-  fillFrom(primarySorted, 1, true)
-  // 第二轮：放宽渠道上限，允许同歌手最多 2 首
-  if (pickedNew.length < newTarget) fillFrom(primarySorted, 2, false)
-  // 第三轮：仍不足时才回退到较早曝光过的候选（按曝光时间从早到晚）
+  // 第一轮：优先未曝光新歌，每歌手最多 1 首 + 每种子最多 2 首 + 渠道均衡
+  fillFrom(primarySorted, 1, 2, true)
+  // 第二轮：放宽渠道上限，允许同歌手最多 2 首 + 每种子最多 3 首
+  if (pickedNew.length < newTarget) fillFrom(primarySorted, 2, 3, false)
+  // 第三轮：仍不足时才回退到较早曝光过的候选（按曝光时间从早到晚，仍守单种子上限 3 首）
   if (pickedNew.length < newTarget && fallbackSorted.length) {
     fallbackSorted.sort((a, b) => (recentShown[nameKey(a.song)] ?? 0) - (recentShown[nameKey(b.song)] ?? 0))
-    fillFrom(fallbackSorted, 2, false)
+    fillFrom(fallbackSorted, 2, 3, false)
   }
 
-  // 最终按歌手间距整理新歌顺序，避免同歌手相邻
+  // 最终按歌手间距整理新歌顺序，附带隐式血统元数据（剥离 _pop）
   const arrangedNew = arrangeWithArtistSpacing(pickedNew, newTarget, 4)
-    .map(item => ({ ...item.song, _rec: 1, _reason: item.reason }))
+    .map(item => ({
+      ...stripPop(item.song),
+      _rec: 1,
+      _reason: item.reason,
+      _channel: item.channel,
+      ...(item.primarySeedKey ? { _seedKey: item.primarySeedKey } : {}),
+      ...(item.playlistId ? { _playlistId: item.playlistId } : {}),
+      _bucketIds: pickTopBucketIds(item.bucketIds, 4),
+    }))
 
-  // 若四路召回仍不足（极少数断网/极端屏蔽场景），用同口味冷启动兜底补齐
-  if (arrangedNew.length < newTarget) {
+  // 若四路召回极度不足（极少数断网/极端屏蔽导致几乎无候选时），才用冷启动兜底，避免小缺口引入泛化杂曲
+  if (arrangedNew.length < Math.min(newTarget, 6)) {
     const extraExKeys = new Set([...excludeKeys, ...arrangedNew.map(nameKey)])
     const extraExIds = new Set([...excludeIds, ...arrangedNew.map(s => s.id)])
     const fill = await coldStartRecommend(newTarget - arrangedNew.length, profile, extraExIds, extraExKeys)
@@ -1471,8 +2012,10 @@ const selectExploreBuckets = (
     const exploreCooldown = recentExplore && (now - recentExplore < EXPLORED_COOLDOWN) ? 0.08 : 1.0
     const recentDislike = recMem.dislikedBuckets?.[bucket.id]
     const dislikeCooldown = recentDislike && (now - recentDislike < DISLIKED_BUCKET_COOLDOWN) ? 0.03 : 1.0
+    const effNegBucket = effectiveNegWeight(recMem.negBuckets, bucket.id, NEG_BUCKET_HALF_LIFE, now)
+    const negBucketFactor = effNegBucket > 0 ? Math.max(0.05, Math.pow(0.45, effNegBucket)) : 1.0
     const indieBoost = bucket.id === 'genre_indie' ? 1.25 : 1.0
-    const w = Math.max(0.0005, inverseExp * dominantPenalty * exploreCooldown * dislikeCooldown * indieBoost)
+    const w = Math.max(0.0005, inverseExp * dominantPenalty * exploreCooldown * dislikeCooldown * negBucketFactor * indieBoost)
     return { bucket, w, exp }
   })
 
@@ -1560,8 +2103,19 @@ export const exploreStream = async(opts: StreamOptions = {}): Promise<StreamResu
       if (isNoisyTitle(s.name, { allowLive: false, allowInstrumental: allowInst })) continue
       out.push(s)
     }
-    // 结合可播平台排序 + 充分洗牌（零熟悉歌手加分！）
-    const scored = out.map(s => ({ s, r: (profile.sourceScores[s.source] ?? 0.5) * 0.25 + Math.random() }))
+    // 结合可播平台排序 + 负向歌手/邻居降权 + 充分洗牌（零熟悉歌手加分！）
+    const nowTs = Date.now()
+    const scored = out.map(s => {
+      const k = nameKey(s)
+      const effNegSinger = singersOf(s.singer).reduce(
+        (m, n) => Math.max(m, effectiveNegWeight(recMem.negSingers, cleanSingerName(n), NEG_SINGER_HALF_LIFE, nowTs)),
+        0,
+      )
+      const effNegNeighbor = effectiveNegWeight(recMem.negNeighbors, k, NEG_NEIGHBOR_HALF_LIFE, nowTs)
+      const base = (profile.sourceScores[s.source] ?? 0.5) * 0.25 + Math.random()
+      const r = base * Math.pow(0.55, effNegSinger) - effNegNeighbor * 0.65
+      return { s, r }
+    })
     scored.sort((a, b) => b.r - a.r)
     return scored.map(x => x.s)
   }
@@ -1591,7 +2145,19 @@ export const exploreStream = async(opts: StreamOptions = {}): Promise<StreamResu
           if (songSingers.some(a => usedArtists.has(a))) continue
           usedKeys.add(k)
           for (const a of songSingers) usedArtists.add(a)
-          songs.push({ ...s, _rec: 1, _bucketId: bucket.id, _reason: bucket.exploreLabel })
+          const bSet = new Set<string>([bucket.id])
+          const meta = getHarvestedTxMeta(k)
+          if (meta) for (const b of mapTxMetaToBuckets(meta)) bSet.add(b)
+          const lang = detectSongLanguage(s)
+          if (lang) bSet.add(lang)
+          songs.push({
+            ...stripPop(s),
+            _rec: 1,
+            _bucketId: bucket.id,
+            _channel: 'tag',
+            _bucketIds: pickTopBucketIds(bSet, 4),
+            _reason: bucket.exploreLabel,
+          })
           progressed = true
           break
         }
@@ -1688,16 +2254,16 @@ export const similarSongs = async(song: any): Promise<any[]> => {
       merged.set(k, s)
     }
   }
-  if (merged.size >= 5) return [...merged.values()]
+  if (merged.size >= 5) return [...merged.values()].map(stripPop)
   const singer = mainSinger(song)
-  if (!singer) return [...merged.values()]
+  if (!singer) return [...merged.values()].map(stripPop)
   const artistList = await artistTopSongs(singer, profile.preferredSources).catch(() => [])
   for (const s of artistList) {
     const k = nameKey(s)
     if (!k || k === seedKey || merged.has(k)) continue
     merged.set(k, s)
   }
-  return [...merged.values()]
+  return [...merged.values()].map(stripPop)
 }
 
 // ---------- 口味摘要（供前端 UI 展示，秒返） ----------
@@ -1731,8 +2297,10 @@ export const discover = async() => {
   const artistNames = profile.topArtists.slice(0, 8).map(a => a[0])
   const picks = [...artistNames].sort(() => Math.random() - 0.5).slice(0, 2)
 
-  // 叠加 1 组匹配主口味标签的网易云精品歌单（高质量带封面，减少粉丝水军歌单）
-  const topGenreId = Object.entries(fp.genreDist).filter(([id]) => id !== 'genre_pop').sort((a, b) => b[1] - a[1])[0]?.[0]
+  // 叠加 1 组匹配主口味高占比标签的网易云精品歌单（高质量带封面，减少粉丝水军歌单）
+  const topGenreId = Object.entries(fp.genreDist)
+    .filter(([id, share]) => id !== 'genre_pop' && share >= 0.15)
+    .sort((a, b) => b[1] - a[1])[0]?.[0]
   const topBucket = topGenreId ? BUCKET_MAP.get(topGenreId) : undefined
 
   const [artistForYou, tagForYou, hotListsRaw] = await Promise.all([
@@ -1788,21 +2356,134 @@ export const discover = async() => {
   }
 }
 
-// ---------- 不喜欢 ----------
+// ---------- 四层「不喜欢」同类降权 + 撤销回滚 ----------
 
-export const dislike = (song: any, wholeSinger = false, mode?: RecMode) => {
-  if (!song) return { ok: true }
+interface DislikeUndoSnapshot {
+  token: string
+  t: number
+  lastWriteT: number
+  cancelled: boolean
+  wholeSinger: boolean
+  songId: string
+  songKey: string
+  addedSinger?: string
+  singerExistedBefore: boolean
+  prevDislikedSong: any
+  prevStat?: { skips: number, lastSkip?: number, skipStreak?: number }
+  dislikedBucketKey?: string
+  prevDislikedBucketT?: number
+  syncNegBuckets: NegDeltaRecord[]
+  syncNegSingers: NegDeltaRecord[]
+  syncNegSeeds: NegDeltaRecord[]
+  syncNegPlaylists: NegDeltaRecord[]
+  asyncNegBuckets: NegDeltaRecord[]
+  asyncNegNeighbors: NegDeltaRecord[]
+  removedDaily?: Array<{ index: number, song: any }>
+  dailyDate?: string
+}
+
+const MAX_UNDO_SNAPSHOTS = 10
+let dislikeTokenSeq = 0
+const dislikeUndoHistory = new Map<string, DislikeUndoSnapshot>()
+
+const recordUndoSnapshot = (snap: DislikeUndoSnapshot) => {
+  dislikeUndoHistory.set(snap.token, snap)
+  while (dislikeUndoHistory.size > MAX_UNDO_SNAPSHOTS) {
+    const oldest = dislikeUndoHistory.keys().next().value
+    if (!oldest) break
+    dislikeUndoHistory.delete(oldest)
+  }
+}
+
+const getSyncDistributions = (): { langDist: Record<string, number>, genreDist: Record<string, number> } => {
+  const cached = tasteMemCache ?? load<TasteFingerprint | null>('recTaste', null)
+  if (cached && Object.keys(cached.languageDist ?? {}).length > 0) {
+    return { langDist: cached.languageDist, genreDist: cached.genreDist ?? {} }
+  }
+  const local = buildLocalTasteSignals(buildProfile())
+  return { langDist: normalizeDist(local.langRaw), genreDist: normalizeDist(local.genreRaw) }
+}
+
+const extractSongBucketsForDislike = (song: any): string[] => {
+  const out = new Set<string>()
+  if (Array.isArray(song?._bucketIds)) {
+    for (const id of song._bucketIds) if (typeof id === 'string' && BUCKET_MAP.has(id)) out.add(id)
+  }
+  if (typeof song?._bucketId === 'string' && BUCKET_MAP.has(song._bucketId)) {
+    out.add(song._bucketId)
+  }
+  const k = nameKey(song)
+  if (k && !k.startsWith('|')) {
+    const meta = getHarvestedTxMeta(k)
+    if (meta) {
+      for (const bid of mapTxMetaToBuckets(meta)) if (BUCKET_MAP.has(bid)) out.add(bid)
+    }
+  }
+  const lang = detectSongLanguage(song)
+  if (lang && BUCKET_MAP.has(lang)) out.add(lang)
+  return [...out]
+}
+
+const rollbackWeightedEntries = (
+  map: Record<string, NegWeightEntry> | undefined,
+  records: NegDeltaRecord[],
+) => {
+  if (!map || !records.length) return
+  for (let i = records.length - 1; i >= 0; i--) {
+    const { key, prev, delta, writtenT, writtenW } = records[i]
+    const cur = map[key]
+    if (!cur) continue
+    if (cur.t === writtenT && Math.abs(cur.w - writtenW) < 0.001) {
+      if (prev) map[key] = { ...prev }
+      else delete map[key]
+    } else {
+      const nextW = cur.w - delta
+      if (nextW <= 0.02) delete map[key]
+      else map[key] = { w: Number(nextW.toFixed(4)), t: cur.t }
+    }
+  }
+}
+
+export const dislike = (song: any, wholeSinger = false, mode?: RecMode): DislikeResult => {
+  if (!song) return { ok: true, token: '', affectedBuckets: [] }
   const d = getDislikes()
   d.songs ??= {}
   d.singers ??= []
   const now = Date.now()
+  const token = `dl_${now}_${++dislikeTokenSeq}`
+  const singerName = mainSinger(song) || undefined
+  const songKey = nameKey(song)
+  const songId = song.id ? String(song.id) : ''
 
+  const snap: DislikeUndoSnapshot = {
+    token,
+    t: now,
+    lastWriteT: now,
+    cancelled: false,
+    wholeSinger,
+    songId,
+    songKey,
+    addedSinger: undefined,
+    singerExistedBefore: false,
+    prevDislikedSong: songId && songId in d.songs ? { ...d.songs[songId] } : undefined,
+    syncNegBuckets: [],
+    syncNegSingers: [],
+    syncNegSeeds: [],
+    syncNegPlaylists: [],
+    asyncNegBuckets: [],
+    asyncNegNeighbors: [],
+  }
+
+  // 0. 保留原有拉黑歌曲/歌手 + 扣 stats 跳过
   if (wholeSinger) {
-    const name = mainSinger(song)
-    if (name && !d.singers.includes(name)) d.singers.push(name)
-  } else if (song.id) {
-    d.songs[song.id] = {
-      id: song.id,
+    if (singerName) {
+      snap.addedSinger = singerName
+      snap.singerExistedBefore = d.singers.includes(singerName)
+      if (!snap.singerExistedBefore) d.singers.push(singerName)
+    }
+  } else if (songId) {
+    d.songs[songId] = {
+      id: songId,
       name: song.name,
       singer: song.singer,
       source: song.source,
@@ -1812,8 +2493,9 @@ export const dislike = (song: any, wholeSinger = false, mode?: RecMode) => {
     }
     // 记入跳过惩罚（不刷新 st.last！）
     const stats = getStats()
-    const st = stats.songs[song.id]
+    const st = stats.songs[songId]
     if (st) {
+      snap.prevStat = { skips: st.skips, lastSkip: st.lastSkip, skipStreak: st.skipStreak }
       st.skips += 2
       st.lastSkip = now
       st.skipStreak = (st.skipStreak ?? 0) + 2
@@ -1822,29 +2504,284 @@ export const dislike = (song: any, wholeSinger = false, mode?: RecMode) => {
   }
   save('dislikes', d)
 
-  // 探索模式里点「不喜欢」：把该探索桶放进 7 天冷却
+  // 四层同类降权（不分 explore / recommend，一律执行）
+  const mem = getRecMemory()
+  mem.dislikedBuckets ??= {}
+  mem.negBuckets ??= {}
+  mem.negSingers ??= {}
+  mem.negSeeds ??= {}
+  mem.negPlaylists ??= {}
+  mem.negNeighbors ??= {}
+
+  const { langDist, genreDist } = getSyncDistributions()
+  const dominantLangs = new Set<string>(
+    Object.entries(langDist).filter(([, share]) => share >= 0.5).map(([id]) => id),
+  )
+
+  // (1) 特征桶降权：主力语种（>=50%）只给极微权重 0.25 防误杀，具体曲风/年代/非主力语种给 1.0
+  const affectedBuckets = extractSongBucketsForDislike(song)
+  for (const bid of affectedBuckets) {
+    const b = BUCKET_MAP.get(bid)
+    if (!b) continue
+    let delta = 1.0
+    if (b.dim === 'language' && dominantLangs.has(bid)) delta = 0.25
+    else if (bid === 'genre_pop') delta = (genreDist.genre_pop ?? 0) >= 0.5 ? 0.25 : 0.4
+    const rec = addNegWeight(mem.negBuckets, bid, delta, NEG_BUCKET_HALF_LIFE, now)
+    if (rec) snap.syncNegBuckets.push(rec)
+  }
+
+  // 探索模式里点「不喜欢」：继续保持该探索桶 7 天冷却
   if (mode === 'explore' || song._bucketId) {
     const bucketId = song._bucketId || detectSongLanguage(song)
     if (bucketId && BUCKET_MAP.has(bucketId)) {
-      const mem = getRecMemory()
-      mem.dislikedBuckets ??= {}
+      snap.dislikedBucketKey = bucketId
+      snap.prevDislikedBucketT = mem.dislikedBuckets[bucketId]
       mem.dislikedBuckets[bucketId] = now
-      saveRecMemory(mem)
     }
   }
 
-  // 立刻从今日缓存的每日推荐里剔除
+  // (2) 歌手软降权：将所有参与歌手写入 negSingers（w += 1.2）
+  const allSingers = [...new Set(singersOf(song.singer).map(cleanSingerName).filter(Boolean))]
+  for (const cs of allSingers) {
+    const rec = addNegWeight(mem.negSingers, cs, 1.2, NEG_SINGER_HALF_LIFE, now)
+    if (rec) snap.syncNegSingers.push(rec)
+  }
+
+  // (3) 召回溯源降权：_seedKey -> negSeeds (+1.0)，_playlistId -> negPlaylists (+1.5)
+  const seedKey = typeof song._seedKey === 'string' && song._seedKey.trim() ? song._seedKey.trim() : undefined
+  const playlistId = typeof song._playlistId === 'string' && song._playlistId.trim() ? song._playlistId.trim() : undefined
+  if (seedKey) {
+    const rec = addNegWeight(mem.negSeeds, seedKey, 1.0, NEG_SEED_HALF_LIFE, now)
+    if (rec) snap.syncNegSeeds.push(rec)
+  }
+  if (playlistId) {
+    const rec = addNegWeight(mem.negPlaylists, playlistId, 1.5, NEG_PLAYLIST_HALF_LIFE, now)
+    if (rec) snap.syncNegPlaylists.push(rec)
+  }
+
+  saveRecMemory(mem)
+
+  // 立刻从今日缓存的每日推荐里剔除（并记录被删曲目以便撤销恢复）
   const cache = load<any>('daily', null)
   if (cache?.songs) {
     const targetSinger = cleanSingerName(mainSinger(song))
-    const targetKey = nameKey(song)
-    cache.songs = cache.songs.filter((s: any) =>
-      wholeSinger
-        ? !singersOf(s.singer).some(n => cleanSingerName(n) === targetSinger)
-        : (s.id !== song.id && nameKey(s) !== targetKey),
-    )
-    save('daily', cache)
+    const removed: Array<{ index: number, song: any }> = []
+    const kept: any[] = []
+    cache.songs.forEach((s: any, idx: number) => {
+      const hit = wholeSinger
+        ? singersOf(s.singer).some(n => cleanSingerName(n) === targetSinger)
+        : (s.id === song.id || nameKey(s) === songKey)
+      if (hit) removed.push({ index: idx, song: s })
+      else kept.push(s)
+    })
+    if (removed.length) {
+      snap.removedDaily = removed
+      snap.dailyDate = cache.date
+      cache.songs = kept
+      save('daily', cache)
+    }
   }
+
+  recordUndoSnapshot(snap)
+
+  // (4) 异步负向邻域扩散（fire-and-forget，绝不阻塞返回！）
+  const affectedSet = new Set(affectedBuckets)
+  void (async() => {
+    try {
+      const [txList, wyList, simiPls] = await Promise.all([
+        txSimilar(song).catch(() => []),
+        wySimilar(song).catch(() => []),
+        wySimiPlaylists(song).catch(() => []),
+      ])
+      if (snap.cancelled) return
+
+      // 交替合并双平台前 15 首相似邻居写入 negNeighbors
+      const neighborKeys: string[] = []
+      const seenN = new Set<string>(songKey ? [songKey] : [])
+      const maxLen = Math.max(txList.length, wyList.length)
+      for (let i = 0; i < maxLen && neighborKeys.length < 15; i++) {
+        for (const srcList of [txList, wyList]) {
+          const item = srcList[i]
+          if (!item) continue
+          const nk = nameKey(item)
+          if (!nk || nk.startsWith('|') || seenN.has(nk)) continue
+          seenN.add(nk)
+          neighborKeys.push(nk)
+          if (neighborKeys.length >= 15) break
+        }
+      }
+
+      // 聚合 simiPlaylist 高频细分曲风/年代标签（过滤 genre_pop 与主力语种）
+      const tagCounts = new Map<string, number>()
+      for (const pl of simiPls) {
+        if (!pl?.tags?.length) continue
+        const plBuckets = new Set<string>()
+        for (const tag of pl.tags) {
+          for (const bid of matchBucketsFromTag(tag)) {
+            if (bid === 'genre_pop' || dominantLangs.has(bid) || affectedSet.has(bid)) continue
+            const b = BUCKET_MAP.get(bid)
+            if (!b || (b.dim !== 'genre' && b.dim !== 'era')) continue
+            plBuckets.add(bid)
+          }
+        }
+        for (const bid of plBuckets) tagCounts.set(bid, (tagCounts.get(bid) ?? 0) + 1)
+      }
+      const minHits = simiPls.length >= 2 ? 2 : 1
+      const highFreqBuckets = [...tagCounts.entries()]
+        .filter(([, c]) => c >= minHits)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([bid]) => bid)
+
+      if (!neighborKeys.length && !highFreqBuckets.length) return
+      if (snap.cancelled) return
+
+      const asyncNow = Date.now()
+      const freshMem = getRecMemory()
+      freshMem.negNeighbors ??= {}
+      freshMem.negBuckets ??= {}
+      neighborKeys.forEach((nk, idx) => {
+        const w = Number((1.0 / (1 + idx / 8)).toFixed(4))
+        const rec = addNegWeight(freshMem.negNeighbors!, nk, w, NEG_NEIGHBOR_HALF_LIFE, asyncNow)
+        if (rec) snap.asyncNegNeighbors.push(rec)
+      })
+      for (const bid of highFreqBuckets) {
+        const rec = addNegWeight(freshMem.negBuckets!, bid, 0.45, NEG_BUCKET_HALF_LIFE, asyncNow)
+        if (rec) snap.asyncNegBuckets.push(rec)
+      }
+      snap.lastWriteT = Math.max(snap.lastWriteT, asyncNow)
+      saveRecMemory(freshMem)
+    } catch {}
+  })()
+
+  return {
+    ok: true,
+    token,
+    affectedBuckets,
+    ...(seedKey ? { seedKey } : {}),
+    ...(playlistId ? { playlistId } : {}),
+    ...(singerName ? { singer: singerName } : {}),
+  }
+}
+
+export const undoDislike = (song: any, token?: string, wholeSinger = false): { ok: boolean } => {
+  const snap = token ? dislikeUndoHistory.get(token) : undefined
+  if (snap) {
+    snap.cancelled = true
+    dislikeUndoHistory.delete(token!)
+
+    // 1. 回滚 dislikes
+    const d = getDislikes()
+    d.songs ??= {}
+    d.singers ??= []
+    if (snap.wholeSinger || wholeSinger) {
+      const target = cleanSingerName(snap.addedSinger || mainSinger(song))
+      if (!snap.singerExistedBefore && target) {
+        d.singers = d.singers.filter(s => cleanSingerName(s) !== target)
+      }
+    }
+    if (!snap.wholeSinger && snap.songId) {
+      if (snap.prevDislikedSong !== undefined) d.songs[snap.songId] = snap.prevDislikedSong
+      else delete d.songs[snap.songId]
+    }
+    save('dislikes', d)
+
+    // 2. 精确回滚 stats
+    if (snap.prevStat && snap.songId) {
+      const stats = getStats()
+      const st = stats.songs[snap.songId]
+      if (st) {
+        st.skips = Math.max(0, st.skips - 2)
+        if (snap.prevStat.lastSkip !== undefined) st.lastSkip = snap.prevStat.lastSkip
+        else delete st.lastSkip
+        if (snap.prevStat.skipStreak !== undefined) st.skipStreak = snap.prevStat.skipStreak
+        else delete st.skipStreak
+        save('stats', stats)
+      }
+    }
+
+    // 3. 精确回滚 recMemory（先滚异步扩散再滚同步写入）
+    const mem = getRecMemory()
+    rollbackWeightedEntries(mem.negNeighbors, snap.asyncNegNeighbors)
+    rollbackWeightedEntries(mem.negBuckets, snap.asyncNegBuckets)
+    rollbackWeightedEntries(mem.negBuckets, snap.syncNegBuckets)
+    rollbackWeightedEntries(mem.negSingers, snap.syncNegSingers)
+    rollbackWeightedEntries(mem.negSeeds, snap.syncNegSeeds)
+    rollbackWeightedEntries(mem.negPlaylists, snap.syncNegPlaylists)
+    if (snap.dislikedBucketKey && mem.dislikedBuckets) {
+      if (snap.prevDislikedBucketT !== undefined) mem.dislikedBuckets[snap.dislikedBucketKey] = snap.prevDislikedBucketT
+      else delete mem.dislikedBuckets[snap.dislikedBucketKey]
+    }
+    saveRecMemory(mem)
+
+    // 4. 恢复被从今日推荐剔除的歌曲
+    if (snap.removedDaily?.length && snap.dailyDate) {
+      const cache = load<any>('daily', null)
+      if (cache?.date === snap.dailyDate && Array.isArray(cache.songs)) {
+        const existingIds = new Set(cache.songs.map((s: any) => s?.id))
+        for (const item of snap.removedDaily) {
+          if (item.song?.id && !existingIds.has(item.song.id)) {
+            cache.songs.splice(Math.min(item.index, cache.songs.length), 0, item.song)
+            existingIds.add(item.song.id)
+          }
+        }
+        save('daily', cache)
+      }
+    }
+
+    return { ok: true }
+  }
+
+  // Fallback：token 不在内存时安全移除 dislikes 并对 stats / recMemory 做安全减量
+  if (!song) return { ok: false }
+  const d = getDislikes()
+  d.songs ??= {}
+  d.singers ??= []
+  const targetKey = nameKey(song)
+  if (wholeSinger) {
+    const targetSinger = cleanSingerName(mainSinger(song))
+    if (targetSinger) d.singers = d.singers.filter(s => cleanSingerName(s) !== targetSinger)
+  } else {
+    if (song.id) delete d.songs[song.id]
+    for (const [id, info] of Object.entries(d.songs)) {
+      if (info && nameKey(info) === targetKey) delete d.songs[id]
+    }
+  }
+  save('dislikes', d)
+
+  if (!wholeSinger && song.id) {
+    const stats = getStats()
+    const st = stats.songs[song.id]
+    if (st) {
+      st.skips = Math.max(0, st.skips - 2)
+      st.skipStreak = Math.max(0, (st.skipStreak ?? 0) - 2)
+      save('stats', stats)
+    }
+  }
+
+  const mem = getRecMemory()
+  const safeDec = (map: Record<string, NegWeightEntry> | undefined, key: string, delta: number) => {
+    if (!map || !key || !map[key]) return
+    const nw = map[key].w - delta
+    if (nw <= 0.02) delete map[key]
+    else map[key] = { w: Number(nw.toFixed(4)), t: map[key].t }
+  }
+  const { langDist, genreDist } = getSyncDistributions()
+  for (const bid of extractSongBucketsForDislike(song)) {
+    const b = BUCKET_MAP.get(bid)
+    if (!b) continue
+    let delta = 1.0
+    if (b.dim === 'language' && (langDist[bid] ?? 0) >= 0.5) delta = 0.25
+    else if (bid === 'genre_pop') delta = (genreDist.genre_pop ?? 0) >= 0.5 ? 0.25 : 0.4
+    safeDec(mem.negBuckets, bid, delta)
+  }
+  for (const cs of new Set(singersOf(song.singer).map(cleanSingerName).filter(Boolean))) {
+    safeDec(mem.negSingers, cs, 1.2)
+  }
+  if (typeof song._seedKey === 'string' && song._seedKey.trim()) safeDec(mem.negSeeds, song._seedKey.trim(), 1.0)
+  if (typeof song._playlistId === 'string' && song._playlistId.trim()) safeDec(mem.negPlaylists, song._playlistId.trim(), 1.5)
+  if (typeof song._bucketId === 'string' && mem.dislikedBuckets) delete mem.dislikedBuckets[song._bucketId]
+  saveRecMemory(mem)
 
   return { ok: true }
 }

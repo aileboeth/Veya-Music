@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { api, on, type Song } from './api'
 import { isLoved, removeSongs, toggleLove } from './lists'
-import { addNext, enqueue, onDislike, player, playSong, removeFromQueue, startRadio } from './player'
+import { addNext, dislikeCurrent, enqueue, notifyDislike, onDislike, player, playSong, purgeQueueForDislike, showDislikeToast, startRadio, type DislikeResult } from './player'
 import { settings } from './settings'
 import { go, openMenu, pickListFor, toast, type MenuItem } from './ui'
 import { pushSong } from './remote'
@@ -21,11 +21,20 @@ on('data:changed', (key: string) => { if (key == 'daily' || key == 'dislikes') d
 onDislike(() => { dislikeVersion.value++ })
 
 export const dislike = async(song: Song, singer = false) => {
-  await api('rec.dislike', song, singer)
-  dislikeVersion.value++
-  toast(singer ? `以后不再推荐 ${song.singer.split(/、|&/)[0]} 的歌` : `以后不再推荐《${song.name}》，相似的歌也会少推`)
-  // 正在放的就是这首：从队列里拿掉并切到下一首
-  if (!singer && player.song?.id == song.id) removeFromQueue(player.index)
+  // 正在放的就是这首：走统一的切歌 + 队列即时净化 + 可操作 Toast
+  if (player.song?.id == song.id) {
+    await dislikeCurrent(singer)
+    return
+  }
+  const mode = player.radio ? (player.radioMode || undefined) : undefined
+  const res = await api<DislikeResult>('rec.dislike', song, singer, mode).catch(() => null)
+  if (!res || res.ok === false) {
+    toast('操作失败，请稍后再试', 'error')
+    return
+  }
+  purgeQueueForDislike(song, singer, res)
+  notifyDislike()
+  showDislikeToast(song, singer, res, mode, true)
 }
 
 export interface SongMenuOptions {
@@ -33,8 +42,10 @@ export interface SongMenuOptions {
   listId?: string
   /** 自定义播放动作（在列表里双击播放整个列表） */
   play?: () => void
-  /** 推荐类列表：显示「不喜欢」 */
+  /** 推荐类列表 / 最近播放：显示「不喜欢」 */
   recommend?: boolean
+  /** 自定义不喜欢动作（例如播放队列里移除指定行） */
+  onDislike?: (wholeSinger: boolean) => void | Promise<void>
   onRemoved?: () => void
 }
 
@@ -61,8 +72,12 @@ export const openSongMenu = (e: MouseEvent, song: Song, opts: SongMenuOptions = 
   }
   if (opts.recommend) {
     items.push({ divider: true })
-    items.push({ label: '不喜欢这首歌', icon: 'ban', action: () => { void dislike(song).then(opts.onRemoved) } })
-    if (mainSinger) items.push({ label: `不喜欢「${mainSinger}」`, icon: 'ban', action: () => { void dislike(song, true).then(opts.onRemoved) } })
+    const runDislike = (wholeSinger: boolean) => {
+      const p = opts.onDislike ? opts.onDislike(wholeSinger) : dislike(song, wholeSinger)
+      void Promise.resolve(p).then(() => opts.onRemoved?.())
+    }
+    items.push({ label: '不喜欢这首歌', icon: 'thumb-down', action: () => runDislike(false) })
+    if (mainSinger) items.push({ label: `不再推荐「${mainSinger}」`, icon: 'ban', action: () => runDislike(true) })
   }
   if (opts.listId) {
     items.push({ divider: true })

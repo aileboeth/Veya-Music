@@ -5,7 +5,7 @@ import Cover from '../components/Cover.vue'
 import Icon from '../components/Icon.vue'
 import Page from '../components/Page.vue'
 import SongList from '../components/SongList.vue'
-import { countRemoved, getList, removeList, removeSongs, toggleExcludeComfort } from '../lists'
+import { countRemoved, getList, removeList, removeSongs, toggleExcludeComfort, toggleExcludeRecommend } from '../lists'
 import { enqueue, playList } from '../player'
 import { settings } from '../settings'
 import { download } from '../songMenu'
@@ -99,14 +99,24 @@ const more = (e: MouseEvent) => {
       const name = await promptDialog('重命名歌单', l.name)
       if (name) l.name = name.slice(0, 60)
     } },
-    ...(l.id != 'love' ? [{
-      label: l.excludeComfort ? '加入舒适模式' : '不加入舒适模式',
-      icon: l.excludeComfort ? 'heart' : 'ban',
-      action: () => {
-        const excluded = toggleExcludeComfort(l.id)
-        toast(excluded ? '已从舒适模式排除' : '已加入舒适模式', 'success')
+    ...(l.id != 'love' ? [
+      {
+        label: l.excludeComfort ? '加入舒适模式' : '不加入舒适模式',
+        icon: l.excludeComfort ? 'heart' : 'ban',
+        action: () => {
+          const excluded = toggleExcludeComfort(l.id)
+          toast(excluded ? '已从舒适模式排除' : '已加入舒适模式', 'success')
+        },
       },
-    }] : []),
+      {
+        label: l.excludeRecommend ? '参与推荐种子' : '不参与推荐种子',
+        icon: l.excludeRecommend ? 'sparkle' : 'ban',
+        action: () => {
+          const excluded = toggleExcludeRecommend(l.id)
+          toast(excluded ? '此歌单不再作为推荐种子' : '此歌单已恢复参与推荐种子', 'success')
+        },
+      },
+    ] : []),
     ...(l.removed?.length && l.sourceListId ? [{ label: `找回删掉的歌（${l.removed.length} 首）…`, icon: 'refresh', action: () => void sync(true) }] : []),
     { label: '清空歌单', icon: 'trash', danger: true, disabled: !allSongs.value.length, action: async() => {
       const total = l.songs.length
@@ -134,6 +144,7 @@ const more = (e: MouseEvent) => {
         <div class="hero-tag">
           <span>我的歌单<template v-if="list.source"> · 收藏自{{ sourceName(list.source) }}</template></span>
           <span v-if="list.id != 'love' && list.excludeComfort" class="comfort-pill" title="此歌单不会出现在舒适模式随心听中">不进舒适模式</span>
+          <span v-if="list.id != 'love' && list.excludeRecommend" class="comfort-pill" title="此歌单不会作为推荐种子，也不计入口味画像">不参与推荐</span>
         </div>
         <h1>{{ list.name }}</h1>
         <div class="hero-btns">

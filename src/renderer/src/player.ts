@@ -2,11 +2,11 @@
 import { markRaw, reactive, watch } from 'vue'
 import { api, formatTime, on, qualityName, type Song } from './api'
 import { REC_MODES, settings, type RecMode } from './settings'
-import { toast } from './ui'
+import { toast, type ToastAction } from './ui'
 import { buildLyric, type LyricLine } from './lyricFx'
 import { isAndroid } from './platform'
 import { NativeAudio } from './nativeAudio'
-import { isLoved, loveList, toggleLove } from './lists'
+import { getList, isLoved, loveList, onSongAdded, toggleLove } from './lists'
 
 export interface QueueSource { type: string, name: string, route?: { name: string, params: Record<string, any> } }
 export type { LyricLine }
@@ -18,6 +18,18 @@ interface RecStreamResult {
   poolSize?: number
   emptyReason?: string
 }
+
+export interface DislikeResult {
+  ok?: boolean
+  token?: string
+  affectedBuckets?: string[]
+  seedKey?: string
+  playlistId?: string
+  singer?: string
+}
+
+export const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
+const BROAD_NEG_BUCKETS = new Set(['lang_zh', 'genre_pop'])
 
 const isRecMode = (v: any): v is RecMode => v == 'comfort' || v == 'recommend' || v == 'explore'
 const labelFor = (mode: RecMode) => REC_MODES.find(m => m.id == mode)?.label ?? '推荐模式'
@@ -32,6 +44,18 @@ const mainSingerOf = (song: Song) =>
   String(song.singer ?? '').split(/、|&|;|；|\/|,|，|\|/)[0]?.trim() ?? ''
 const normSongKey = (song: Song) =>
   `${String(song.name ?? '').replace(/[（(【\[].*?[）)】\]]/g, '').replace(/\s+/g, '').toLowerCase()}|${mainSingerOf(song).toLowerCase()}`
+const bucketsOf = (song: Song): string[] => {
+  const out: string[] = []
+  if (Array.isArray(song._bucketIds)) {
+    for (const b of song._bucketIds) if (typeof b == 'string' && b) out.push(b)
+  }
+  if (typeof song._bucketId == 'string' && song._bucketId && !out.includes(song._bucketId)) {
+    out.push(song._bucketId)
+  }
+  return out
+}
+const isProtectedRevisit = (song: Song | null | undefined): boolean =>
+  !!song && (!!song._comfort || !!song._revisit || (!!song._reason && COMFORT_REASONS.has(song._reason)))
 const resolveSource = (from?: string | QueueSource): QueueSource => {
   if (!from) return { type: 'normal', name: '单曲播放' }
   if (typeof from == 'string') {
@@ -62,6 +86,13 @@ export const player = reactive({
   lyricWindow: false,
   suppressAutoContinue: false,
 })
+
+export const isDislikeable = (song: Song | null | undefined): boolean => {
+  if (!song || song._comfort || song._revisit) return false
+  if (player.radio && player.radioMode === 'comfort') return false
+  if (song._reason && COMFORT_REASONS.has(song._reason)) return false
+  return (player.radio && player.radioMode !== 'comfort') || !!song._rec || !!song._reason || player.source?.type == 'daily'
+}
 
 // 手机版：原生播放器（后台、锁屏、通知栏都能控制），接口和 audio 元素一样
 const nativeAudio = isAndroid ? new NativeAudio((window as any).__veyaNativePlayer) : null
@@ -132,6 +163,7 @@ const stopListeners = new Set<() => void>()
 export const onStop = (fn: () => void) => { stopListeners.add(fn) }
 const dislikeListeners = new Set<() => void>()
 export const onDislike = (fn: () => void) => { dislikeListeners.add(fn) }
+export const notifyDislike = () => { for (const fn of dislikeListeners) fn() }
 
 const pushCompleted = (song: Song | null | undefined) => {
   if (!song?.id) return
@@ -277,9 +309,10 @@ const settleStats = (manualSkip: boolean, ended = false) => {
   const eff = getEffectiveListened()
   const from = player.source?.type
   if (ended || eff >= dur * 0.8) {
-    void api('stats.record', song, { type: 'done', from })
-    pushCompleted(song)
-  } else if (manualSkip && eff < Math.min(45, dur * 0.5)) {
+    void api('stats.record', song, { type: 'done', from, auto: ended && player.radio })
+    // 防止挂机自动播完的陌生歌进入种子池滚雪球：仅已在「我喜欢」里的歌自动入会话正向种子
+    if (isLoved(song)) pushCompleted(song)
+  } else if (manualSkip && eff < dur * 0.6) {
     void api('stats.record', song, { type: 'skip', from, partial: eff >= 15 })
   }
   started = false
@@ -1227,31 +1260,178 @@ export const startRadio = async(seed: Song) => {
 /** 私人电台（兼容旧入口）：按当前随心听模式启动 */
 export const startPersonalRadio = () => startSmartRadio(settings.recMode || 'recommend')
 
-/** 标记当前播放歌曲（或该歌手）为不喜欢：从后续队列移除并切到下一首 */
-export async function dislikeCurrent(wholeSinger = false): Promise<void> {
-  const song = player.song
-  if (!song) return
-  const singer = mainSingerOf(song)
-  const singerLower = singer.toLowerCase()
-  const songKey = normSongKey(song)
-  const mode = player.radio ? (player.radioMode || undefined) : undefined
+const canExtendQueue = () =>
+  !player.suppressAutoContinue && (player.radio || (settings.autoContinueMode != 'off' && settings.playMode == 'order'))
 
-  flushWallListened()
-  started = false
-  recordSessionSeen(song)
+const removeDislikedFromSessionSeeds = (song: Song, wholeSinger: boolean, singerOverride?: string) => {
+  const singerLower = (singerOverride || mainSingerOf(song)).trim().toLowerCase()
+  const songKey = normSongKey(song)
   for (let i = completedInSession.length - 1; i >= 0; i--) {
     const c = completedInSession[i]
     if (c.id == song.id || normSongKey(c) == songKey || (wholeSinger && singerLower && singersOf(c.singer).includes(singerLower))) {
       completedInSession.splice(i, 1)
     }
   }
+}
 
-  let disliked = true
-  await api('rec.dislike', song, wholeSinger, mode).catch(() => { disliked = false })
-  if (disliked) for (const fn of dislikeListeners) fn()
+/** 净化队列中 afterIdx 之后的待播歌曲（跳过曲库重温 / 舒适模式歌） */
+const purgeQueueAfter = (afterIdx: number, song: Song, wholeSinger: boolean, res?: DislikeResult | null): number => {
+  const singerLower = (res?.singer || mainSingerOf(song)).trim().toLowerCase()
+  const songSingers = new Set(singersOf(song.singer))
+  if (singerLower) songSingers.add(singerLower)
+  const songKey = normSongKey(song)
+  const targetPlaylistId = res?.playlistId || song._playlistId || ''
+  const targetSeedKey = res?.seedKey || song._seedKey || ''
+  const rawBuckets = res?.affectedBuckets ?? bucketsOf(song)
+  const negBuckets = new Set(rawBuckets.filter(b => b && !BROAD_NEG_BUCKETS.has(b)))
+  let removed = 0
+  for (let i = player.queue.length - 1; i > afterIdx; i--) {
+    const t = player.queue[i]
+    const tSingers = singersOf(t.singer)
+    const matchSong = t.id == song.id || normSongKey(t) == songKey
+    const matchMainSinger = !!singerLower && tSingers.includes(singerLower)
+    if (wholeSinger && (matchSong || matchMainSinger)) {
+      player.queue.splice(i, 1)
+      removed++
+      continue
+    }
+    if (isProtectedRevisit(t)) {
+      if (matchSong) {
+        player.queue.splice(i, 1)
+        removed++
+      }
+      continue
+    }
+    const matchAnySinger = wholeSinger && songSingers.size > 0 && tSingers.some(s => songSingers.has(s))
+    const matchPlaylist = !!targetPlaylistId && t._playlistId == targetPlaylistId
+    const matchSeed = !!targetSeedKey && t._seedKey == targetSeedKey
+    const matchBucket = negBuckets.size > 0 && bucketsOf(t).some(b => negBuckets.has(b))
+    if (matchSong || matchMainSinger || matchAnySinger || matchPlaylist || matchSeed || matchBucket) {
+      player.queue.splice(i, 1)
+      removed++
+    }
+  }
+  if (removed > 0) shuffleHistory.length = 0
+  return removed
+}
+
+const purgeSingerFromQueue = (singerName: string): number => {
+  const singerLower = singerName.trim().toLowerCase()
+  if (!singerLower) return 0
+  for (let i = completedInSession.length - 1; i >= 0; i--) {
+    if (singersOf(completedInSession[i].singer).includes(singerLower)) completedInSession.splice(i, 1)
+  }
+  let removed = 0
+  for (let i = player.queue.length - 1; i > player.index; i--) {
+    if (singersOf(player.queue[i].singer).includes(singerLower)) {
+      player.queue.splice(i, 1)
+      removed++
+    }
+  }
+  if (removed > 0) {
+    shuffleHistory.length = 0
+    queueVer++
+    extendPromise = null
+    player.extending = false
+    if (nativeAudio && started) void prefetchNext(true)
+    if (canExtendQueue() && player.queue.length - 1 - player.index <= 4) void extendQueue()
+  }
+  return removed
+}
+
+export const undoDislikeSong = async(song: Song, dislikeToken?: string, wholeSinger = false): Promise<boolean> => {
+  const res = await api<{ ok?: boolean }>('rec.undoDislike', song, dislikeToken, wholeSinger).catch(() => null)
+  if (!res || res.ok === false) {
+    toast('撤销失败，请稍后再试', 'error')
+    return false
+  }
+  const seenIdx = sessionSeenIds.indexOf(song.id)
+  if (seenIdx > -1) sessionSeenIds.splice(seenIdx, 1)
+  notifyDislike()
+  toast('已撤销不喜欢', 'success')
+  return true
+}
+
+const escalateDislikeSinger = async(song: Song, singerName: string, mode?: RecMode) => {
+  const res = await api<DislikeResult>('rec.dislike', song, true, mode).catch(() => null)
+  if (!res || res.ok === false) {
+    toast('操作失败，请稍后再试', 'error')
+    return
+  }
+  const resolvedSinger = res.singer || singerName || mainSingerOf(song)
+  purgeSingerFromQueue(resolvedSinger)
+  notifyDislike()
+  showDislikeToast(song, true, res, mode)
+}
+
+export const showDislikeToast = (
+  song: Song,
+  wholeSinger: boolean,
+  res: DislikeResult | null,
+  mode?: RecMode,
+  withSongTitle = false,
+) => {
+  const singer = res?.singer || mainSingerOf(song)
+  const actions: ToastAction[] = []
+  if (!wholeSinger && singer) {
+    actions.push({
+      label: `不再推荐 ${singer}`,
+      onClick: () => void escalateDislikeSinger(song, singer, mode),
+    })
+  }
+  actions.push({
+    label: '撤销',
+    primary: true,
+    onClick: () => void undoDislikeSong(song, res?.token, wholeSinger),
+  })
+  const text = wholeSinger
+    ? (singer ? `不再推荐 ${singer}` : '不再推荐这位歌手')
+    : (withSongTitle ? `已不喜欢《${song.name}》，将减少此类推荐` : '已不喜欢，将减少此类推荐')
+  toast(text, { type: 'info', ms: 4500, actions })
+}
+
+/** 外部入口（如日推/最近播放）标记非当前播放歌曲不喜欢时，同步净化当前队列待播项 */
+export const purgeQueueForDislike = (song: Song, wholeSinger: boolean, res?: DislikeResult | null) => {
+  recordSessionSeen(song)
+  removeDislikedFromSessionSeeds(song, wholeSinger, res?.singer)
+  if (player.queue.length && player.index >= -1) {
+    const purged = purgeQueueAfter(player.index, song, wholeSinger, res)
+    if (purged > 0) {
+      queueVer++
+      extendPromise = null
+      player.extending = false
+      if (nativeAudio && started) void prefetchNext(true)
+      if (canExtendQueue() && player.queue.length - 1 - player.index <= 4) void extendQueue()
+    }
+  }
+}
+
+let dislikingId = ''
+
+/** 标记当前播放歌曲（或该歌手）为不喜欢：即时净化待播队列并切到下一首 */
+export async function dislikeCurrent(wholeSinger = false): Promise<void> {
+  const song = player.song
+  if (!song || dislikingId == song.id) return
+  dislikingId = song.id
+  const mode = player.radio ? (player.radioMode || undefined) : undefined
+
+  flushWallListened()
+  started = false
+  recordSessionSeen(song)
+  removeDislikedFromSessionSeeds(song, wholeSinger)
+
+  let res: DislikeResult | null = null
+  try {
+    res = await api<DislikeResult>('rec.dislike', song, wholeSinger, mode).catch(() => null)
+  } finally {
+    if (dislikingId == song.id) dislikingId = ''
+  }
+  const ok = !!res && res.ok !== false
+  if (ok) notifyDislike()
   if (player.song?.id != song.id) return
 
-  toast(wholeSinger && singer ? `不再推荐 ${singer}` : '已标记不喜欢，后续不再推荐')
+  if (ok) showDislikeToast(song, wholeSinger, res, mode, false)
+  else toast('操作失败，请稍后再试', 'error')
 
   const curIdx = player.queue[player.index]?.id == song.id
     ? player.index
@@ -1259,30 +1439,25 @@ export async function dislikeCurrent(wholeSinger = false): Promise<void> {
 
   if (nativeAudio) clearPrefetch(true)
 
+  // 让旧权重进行中的续播失效，确保新补歌立刻应用刚写入的负向权重
+  queueVer++
+  extendPromise = null
+  player.extending = false
+
   if (curIdx > -1) {
-    for (let i = player.queue.length - 1; i > curIdx; i--) {
-      const t = player.queue[i]
-      const matchSong = t.id == song.id || normSongKey(t) == songKey
-      const matchSinger = wholeSinger && !!singerLower && singersOf(t.singer).includes(singerLower)
-      if (matchSong || matchSinger) player.queue.splice(i, 1)
-    }
+    purgeQueueAfter(curIdx, song, wholeSinger, res)
     player.queue.splice(curIdx, 1)
     shuffleHistory.length = 0
   }
 
-  if (!player.queue.length) {
-    stop()
-    return
-  }
-
+  const canExtend = canExtendQueue()
   const nextIdx = curIdx > -1 ? curIdx : Math.max(0, player.index + 1)
   if (nextIdx < player.queue.length) {
     playIndex(nextIdx, true)
-    if (player.radio && player.queue.length - nextIdx <= 3) void extendQueue()
+    if (canExtend && player.queue.length - 1 - nextIdx <= 4) void extendQueue()
     return
   }
 
-  const canExtend = !player.suppressAutoContinue && (player.radio || (settings.autoContinueMode != 'off' && settings.playMode == 'order'))
   if (canExtend) {
     if (nativeAudio) {
       flushWallListened()
@@ -1305,8 +1480,49 @@ export async function dislikeCurrent(wholeSinger = false): Promise<void> {
     }
   }
 
-  if (settings.playMode == 'loop') playIndex(0, true)
+  if (settings.playMode == 'loop' && player.queue.length) playIndex(0, true)
   else stop()
+}
+
+/** 队列面板事后补救：不喜欢队列里的任意一首（当前曲走切歌，已播/待播移除并净化后续队列） */
+export async function dislikeQueueIndex(index: number, wholeSinger = false): Promise<void> {
+  const song = player.queue[index]
+  if (!song) return
+  if (index == player.index && player.song?.id == song.id) {
+    await dislikeCurrent(wholeSinger)
+    return
+  }
+  const mode = player.radio ? (player.radioMode || undefined) : undefined
+  recordSessionSeen(song)
+  removeDislikedFromSessionSeeds(song, wholeSinger)
+
+  const res = await api<DislikeResult>('rec.dislike', song, wholeSinger, mode).catch(() => null)
+  if (!res || res.ok === false) {
+    toast('操作失败，请稍后再试', 'error')
+    return
+  }
+  notifyDislike()
+
+  const targetIdx = player.queue[index]?.id == song.id ? index : player.queue.findIndex(s => s.id == song.id)
+  let removedUpcoming = false
+  if (targetIdx > -1 && targetIdx != player.index) {
+    player.queue.splice(targetIdx, 1)
+    shuffleHistory.length = 0
+    if (targetIdx < player.index) player.index--
+    else removedUpcoming = true
+  }
+
+  if (player.index >= -1) {
+    const purged = purgeQueueAfter(player.index, song, wholeSinger, res)
+    if (purged > 0 || removedUpcoming) {
+      queueVer++
+      extendPromise = null
+      player.extending = false
+      if (nativeAudio && started) void prefetchNext(true)
+      if (canExtendQueue() && player.queue.length - 1 - player.index <= 4) void extendQueue()
+    }
+  }
+  showDislikeToast(song, wholeSinger, res, mode, true)
 }
 
 const modes = ['order', 'loop', 'shuffle', 'single'] as const
@@ -1335,7 +1551,7 @@ export const setQuality = (quality: string) => {
 export const toggleDesktopLyric = () => void api('lyric.toggle')
 
 // ---------------- 系统集成 ----------------
-const metaOf = (song: Song) => ({ songId: song.id, title: song.name, artist: song.singer, album: song.albumName, artwork: song.img ?? '' })
+const metaOf = (song: Song) => ({ songId: song.id, title: song.name, artist: song.singer, album: song.albumName, artwork: song.img ?? '', canDislike: isDislikeable(song) })
 const updateMediaSession = () => {
   if (nativeAudio) {
     if (player.song) {
@@ -1345,6 +1561,7 @@ const updateMediaSession = () => {
         liked: isLoved(player.song),
         lyricOn: !!player.lyricWindow,
         playMode: settings.playMode,
+        canDislike: isDislikeable(player.song),
       })
     }
     return
@@ -1437,9 +1654,15 @@ export const initPlayer = async() => {
   watch(() => [player.queue.length, player.index, player.song?.id, player.radio, player.radioMode], saveQueue)
   setInterval(() => { if (player.playing) saveQueue() }, 15_000)
 
-  // 播放中给当前歌曲点了喜欢：纳入本次会话正向种子
+  // 播放中给当前歌曲点了喜欢或加入未排除推荐的歌单：纳入本次会话正向种子
   watch(() => [player.song?.id, isLoved(player.song)] as const, ([id, loved], [prevId, prevLoved]) => {
     if (id && id == prevId && loved && !prevLoved && player.song) pushCompleted(player.song)
+  })
+  onSongAdded((songs, listId) => {
+    const cur = player.song
+    if (!cur || !songs.some(s => s.id == cur.id)) return
+    const targetList = getList(listId)
+    if (!targetList?.excludeRecommend) pushCompleted(cur)
   })
 
   // 手机版：同步当前队列 / 我喜欢 / 本地下载快照给原生 MediaLibraryService（供 vivo 原子随身听列表浏览）
@@ -1536,7 +1759,8 @@ export const initPlayer = async() => {
     else if (cmd == 'like') { if (player.song) toggleLove(player.song) }
     else if (cmd == 'setLike') {
       if (player.song && typeof payload?.liked == 'boolean' && isLoved(player.song) != payload.liked) toggleLove(player.song)
-    } else if (cmd == 'lyric') toggleDesktopLyric()
+    } else if (cmd == 'dislike') void dislikeCurrent(false)
+    else if (cmd == 'lyric') toggleDesktopLyric()
     else if (cmd == 'cycleMode') cycleMode()
     else if (cmd == 'setMode' && modes.includes(payload?.mode)) setMode(payload.mode)
     else if (cmd == 'playMedia' && typeof payload?.mediaId == 'string') handlePlayMediaId(payload.mediaId)
@@ -1547,8 +1771,8 @@ export const initPlayer = async() => {
     if (v) pushDesktopLyric()
     if (nativeAudio) updateMediaSession()
   })
-  // 在别处点了喜欢 / 取消喜欢：通知栏上的爱心跟着变
-  if (nativeAudio) watch(() => isLoved(player.song), updateMediaSession)
+  // 喜欢状态 / 不喜欢可用性（切歌或模式变化）变动：通知栏上的按钮跟着更新
+  if (nativeAudio) watch(() => [player.song?.id, isLoved(player.song), isDislikeable(player.song), player.radio, player.radioMode], updateMediaSession)
   on('lyric:request', pushDesktopLyric)
   watch(() => settings.showTranslation, () => {
     pushDesktopLyric()

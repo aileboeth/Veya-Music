@@ -304,6 +304,7 @@ const api: Record<string, (...args: any[]) => any> = {
   'rec.similar': rec.similarSongs,
   'rec.discover': rec.discover,
   'rec.dislike': rec.dislike,
+  'rec.undoDislike': rec.undoDislike,
   'rec.profile': rec.profileSummary,
 
   'import.playlist': (text: string, hint = '') => importPlaylist(text, hint, p => sendMain('import:progress', p)),

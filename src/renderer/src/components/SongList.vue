@@ -15,6 +15,8 @@ const props = withDefaults(defineProps<{
   source?: QueueSource | null
   listId?: string
   recommend?: boolean
+  /** 允许对非「我喜欢」歌曲点不喜欢（用于最近播放页事后补救） */
+  allowDislike?: boolean
   showSource?: boolean
   showToolbar?: boolean
   emptyText?: string
@@ -111,9 +113,11 @@ const play = (index: number) => {
   if (player.song?.id == song.id && player.queue.length == props.songs.length && player.source?.name == props.source?.name) return toggle()
   playList(props.songs, index, props.source)
 }
+const canDislikeSong = (song: Song) => props.recommend || (!!props.allowDislike && !isLoved(song))
+
 const onMenu = (e: MouseEvent, song: Song, index: number) => {
   if (manage.value) return e.preventDefault()
-  openSongMenu(e, song, { listId: props.listId, recommend: props.recommend, play: () => play(index), onRemoved: () => emit('removed') })
+  openSongMenu(e, song, { listId: props.listId, recommend: canDislikeSong(song), play: () => play(index), onRemoved: () => emit('removed') })
 }
 
 // ---- 我的歌单：删除单首 / 批量管理 ----
@@ -226,7 +230,7 @@ watch(filtered, rows => {
               <button class="icon-btn" :class="{ loved: isLoved(row.song) }" :title="isLoved(row.song) ? '取消喜欢' : '喜欢'" @click.stop="toggleLove(row.song)">
                 <Icon :name="isLoved(row.song) ? 'heart-fill' : 'heart'" :size="16" />
               </button>
-              <button v-if="recommend" class="icon-btn" title="不喜欢，以后不再推荐" @click.stop="dislike(row.song).then(() => emit('removed'))"><Icon name="ban" :size="16" /></button>
+              <button v-if="canDislikeSong(row.song)" class="icon-btn dislike-btn" title="不喜欢，以后不再推荐并减少此类推荐" @click.stop="dislike(row.song).then(() => emit('removed'))"><Icon name="thumb-down" :size="16" /></button>
               <button class="icon-btn" title="下一首播放" @click.stop="addNext([row.song])"><Icon name="playnext" :size="16" /></button>
               <button class="icon-btn more-btn" title="更多" @click.stop="onMenu($event, row.song, row.index)"><Icon name="more" :size="16" /></button>
             </div>
@@ -290,7 +294,7 @@ watch(filtered, rows => {
 .song-row:hover .actions { display: flex; }
 .actions .icon-btn { width: 28px; height: 28px; }
 .actions .loved { color: #ff4d6d; }
-.actions .del:hover { color: var(--danger); }
+.actions .del:hover, .actions .dislike-btn:hover { color: var(--danger); }
 .toolbar .btn.small { display: inline-flex; align-items: center; gap: 5px; }
 .song-row.managing { cursor: pointer; }
 .song-row.picked { background: var(--active); }
@@ -328,8 +332,10 @@ watch(filtered, rows => {
 :root.mobile .song-list .m-singer { display: inline; }
 :root.mobile .song-list .reason { display: none; }
 :root.mobile .song-list .actions { display: flex; }
-:root.mobile .song-list .actions .icon-btn:not(.more-btn) { display: none; }
-:root.mobile .song-list .actions .more-btn { width: 40px; height: 40px; color: var(--text3); }
+:root.mobile .song-list .actions .icon-btn:not(.more-btn):not(.dislike-btn) { display: none; }
+:root.mobile .song-list .actions .dislike-btn { width: 34px; height: 40px; color: var(--text3); }
+:root.mobile .song-list .actions .dislike-btn:active { color: var(--danger); }
+:root.mobile .song-list .actions .more-btn { width: 36px; height: 40px; color: var(--text3); }
 :root.mobile .song-list .name { font-size: 15px; }
 :root.mobile .song-list .toolbar { flex-wrap: wrap; }
 :root.mobile .song-list .filter { width: auto; flex: 1; min-width: 140px; height: 36px; border-radius: 18px; }

@@ -65,6 +65,9 @@ object PlayerHub {
     /** 播放模式：order / loop / shuffle / single（与页面 settings.playMode 同步） */
     @Volatile var playMode: String = "order"
         private set
+    /** 当前曲目是否允许在通知栏显示「不喜欢」按钮（随心听非舒适模式 / 每日推荐 / 推荐流歌曲） */
+    @Volatile var canDislike: Boolean = false
+        private set
     private var sleepAt = 0L
     private var sleepAfterSong = false
     private var pauseAtEnd = false
@@ -302,6 +305,7 @@ object PlayerHub {
             val id = mediaItem.localConfiguration?.tag as? Long ?: return
             loadId = id
             meta = pendingMeta.remove(id) ?: nextMeta
+            if (meta.has("canDislike")) canDislike = meta.optBoolean("canDislike", false)
             nextMeta = pendingMeta.values.firstOrNull() ?: JSONObject()
             lines = emptyList()
             wholeLrc = ""
@@ -503,7 +507,7 @@ object PlayerHub {
     /** 通知要显示的内容（PlaybackService 用） */
     data class NotifyInfo(
         val title: String, val artist: String, val album: String, val lyric: String?,
-        val liked: Boolean, val lyricOn: Boolean, val artUrl: String?, val artBytes: ByteArray?,
+        val liked: Boolean, val lyricOn: Boolean, val canDislike: Boolean, val artUrl: String?, val artBytes: ByteArray?,
     )
 
     fun notifyInfo(): NotifyInfo {
@@ -515,6 +519,7 @@ object PlayerHub {
             lyric = if (lockLyric) lines.getOrNull(lineIndex)?.text else null,
             liked = meta.optBoolean("liked"),
             lyricOn = meta.optBoolean("lyricOn"),
+            canDislike = canDislike,
             artUrl = art,
             artBytes = art?.let { Artwork.get(it) },
         )
@@ -545,7 +550,7 @@ object PlayerHub {
     fun diagSummary(): String {
         val p = exo ?: return "exo=null trans=$transitioning"
         val ahead = (p.mediaItemCount - 1 - p.currentMediaItemIndex).coerceAtLeast(0)
-        return "state=${p.playbackState} playWhenReady=${p.playWhenReady} isPlaying=${p.isPlaying} trans=$transitioning items=${p.mediaItemCount} idx=${p.currentMediaItemIndex} ahead=$ahead loadId=$loadId mode=$playMode lrcLen=${wholeLrc.length} song=${meta.optString("title")}"
+        return "state=${p.playbackState} playWhenReady=${p.playWhenReady} isPlaying=${p.isPlaying} trans=$transitioning items=${p.mediaItemCount} idx=${p.currentMediaItemIndex} ahead=$ahead loadId=$loadId mode=$playMode canDislike=$canDislike lrcLen=${wholeLrc.length} song=${meta.optString("title")}"
     }
 
     private fun clearLines(updateMeta: Boolean = true) {
@@ -701,11 +706,13 @@ object PlayerHub {
             "stop" -> {
                 endTransition("stop_cmd", releaseLock = true)
                 pauseAtEnd = false
+                canDislike = false
                 pendingMeta.clear()
                 nextMeta = JSONObject()
                 p.stop()
                 p.clearMediaItems()
                 clearLines(updateMeta = false)
+                PlaybackService.instance?.refreshNotification()
                 WebHost.releasePlaybackKeepAlive()
             }
             "next" -> {
@@ -735,11 +742,12 @@ object PlayerHub {
             "meta" -> {
                 val prevMode = playMode
                 meta = a ?: JSONObject()
+                canDislike = meta.optBoolean("canDislike", false)
                 val mMode = meta.optString("playMode")
                 if (mMode.isNotEmpty()) playMode = mMode
                 updateCurrentMeta()
                 loadArtwork(meta)
-                // 「喜欢」/ 桌面歌词状态变了时歌曲信息不变，播放器不会重画通知
+                // 「喜欢」/「可不喜欢」/ 桌面歌词状态变了时歌曲信息不变，播放器不会重画通知
                 PlaybackService.instance?.refreshNotification()
                 if (playMode != prevMode) PlaybackService.instance?.notifyModeChanged()
                 LyricOverlay.setTitle(trackTitle(meta))

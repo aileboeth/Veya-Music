@@ -97,7 +97,7 @@ export const isNoiseTag = (text: any): boolean => NOISE_TAG_RE.test(String(text 
 /** 曲目标题噪音：Live / 伴奏 / DJ / Remix / 翻唱 / 铃声 / 试听 */
 export const LIVE_TITLE_RE = /(?:[(（[【]\s*(?:live|现场|演唱会|音乐节|unplugged|声生不息|我是歌手|天赐的声音|跨年|巡演)[^)）\]】]*[)）\]】]|\blive\b|现场版)/i
 export const INSTRUMENTAL_TITLE_RE = /(?:伴奏|纯音乐版|消音|卡拉\s*OK|instrumental|karaoke|off\s*vocal|backing\s*track|铃声|试听|片段|和声伴奏)/i
-export const REMIX_COVER_TITLE_RE = /(?:[(（[【]\s*(?:dj|remix|翻唱|cover|加速|降调|0\.8x|0\.9x|1\.2x|sped\s*up|slowed|reverb|串烧|热播版|抖音版|烟嗓版|女生版|男生版|戏腔版)[^)）\]】]*[)）\]】]|\bdj版\b|\bdj\s*remix\b|翻唱|\bcover\b|加速版|降调版)/i
+export const REMIX_COVER_TITLE_RE = /(?:[(（[【]\s*(?:dj|remix|翻唱|翻自|原唱|cover|加速|降调|0\.8x|0\.9x|1\.2x|sped\s*up|slowed|reverb|串烧|热播版|抖音版|烟嗓版|女生版|男生版|戏腔版)[^)）\]】]*[)）\]】]|\bdj版\b|\bdj\s*remix\b|翻唱|\bcover\b|加速版|降调版)/i
 
 export const isNoisyTitle = (
   title: any,

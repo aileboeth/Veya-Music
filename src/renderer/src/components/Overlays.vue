@@ -2,7 +2,7 @@
 // 全局弹层：轻提示、右键菜单、对话框、「添加到歌单」
 import { nextTick, ref, watch } from 'vue'
 import { addSongs, createList, lists } from '../lists'
-import { closeDialog, closeMenu, dialog, listPicker, menu, toast, toasts, type MenuItem } from '../ui'
+import { closeDialog, closeMenu, dialog, dismissToast, listPicker, menu, toast, toasts, type MenuItem, type ToastAction } from '../ui'
 import { isAndroid } from '../platform'
 import Icon from './Icon.vue'
 
@@ -63,12 +63,28 @@ const createAndAdd = () => {
   newListName.value = ''
   addTo(list.id, list.name)
 }
+const runToastAction = (id: number, act: ToastAction) => {
+  dismissToast(id)
+  void act.onClick()
+}
 </script>
 
 <template>
   <!-- 轻提示 -->
   <TransitionGroup name="toast" tag="div" class="toasts">
-    <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">{{ t.text }}</div>
+    <div v-for="t in toasts" :key="t.id" class="toast" :class="[t.type, { 'has-actions': t.actions?.length }]">
+      <span class="toast-text">{{ t.text }}</span>
+      <div v-if="t.actions?.length" class="toast-acts">
+        <button
+          v-for="(act, idx) in t.actions"
+          :key="idx"
+          type="button"
+          class="toast-btn"
+          :class="{ primary: act.primary }"
+          @click.stop="runToastAction(t.id, act)"
+        >{{ act.label }}</button>
+      </div>
+    </div>
   </TransitionGroup>
 
   <!-- 右键菜单 -->
@@ -124,8 +140,16 @@ const createAndAdd = () => {
 </template>
 
 <style scoped>
-.toasts { position: fixed; left: 0; right: 0; bottom: 100px; z-index: 200; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
-.toast { max-width: 560px; padding: 10px 18px; border-radius: 12px; background: rgba(28, 33, 50, 0.92); color: #fff; font-size: 13px; box-shadow: var(--shadow); backdrop-filter: blur(12px); line-height: 1.5; }
+.toasts { position: fixed; left: 0; right: 0; bottom: 100px; z-index: 200; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; padding: 0 16px; }
+.toast { display: inline-flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; max-width: min(560px, 100%); padding: 10px 18px; border-radius: 12px; background: rgba(28, 33, 50, 0.92); color: #fff; font-size: 13px; box-shadow: var(--shadow); backdrop-filter: blur(12px); line-height: 1.5; }
+.toast.has-actions { pointer-events: auto; padding: 8px 12px 8px 16px; border: 1px solid rgba(255, 255, 255, 0.12); }
+.toast-text { line-height: 1.45; }
+.toast-acts { display: inline-flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
+.toast-btn { height: 26px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 600; color: #fff; background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.22); white-space: nowrap; transition: background .15s, transform .1s; }
+.toast-btn:hover { background: rgba(255, 255, 255, 0.26); }
+.toast-btn:active { transform: scale(0.96); }
+.toast-btn.primary { background: rgba(91, 147, 255, 0.34); border-color: rgba(130, 175, 255, 0.52); color: #e2eeff; }
+.toast-btn.primary:hover { background: rgba(91, 147, 255, 0.48); }
 .toast.error { background: rgba(190, 40, 50, 0.94); }
 .toast.success { background: linear-gradient(90deg, rgba(20, 150, 190, 0.96), rgba(60, 90, 235, 0.96)); }
 .toast-enter-active, .toast-leave-active { transition: all .25s ease; }
@@ -171,8 +195,13 @@ const createAndAdd = () => {
 .menu.sheet .grip { width: 38px; height: 4px; border-radius: 2px; background: var(--text3); opacity: .5; margin: 6px auto 8px; }
 .msheet-enter-active, .msheet-leave-active { transition: transform .24s cubic-bezier(.2, .8, .2, 1); }
 .msheet-enter-from, .msheet-leave-to { transform: translateY(100%); }
-:root.mobile .toasts { bottom: calc(var(--safe-bottom, 0px) + 150px); padding: 0 20px; }
-:root.mobile .toast { font-size: 14px; }
+:root.mobile .toasts { bottom: calc(var(--safe-bottom, 0px) + 150px); padding: 0 14px; }
+:root.mobile .toast { font-size: 13.5px; }
+:root.mobile .toast.has-actions { padding: 9px 12px 9px 14px; gap: 8px 10px; }
+:root.mobile .toast-btn { height: 32px; padding: 0 12px; font-size: 12.5px; border-radius: 10px; }
+:root.mobile .toast-btn:hover { background: rgba(255, 255, 255, 0.16); }
+:root.mobile .toast-btn.primary:hover { background: rgba(91, 147, 255, 0.34); }
+:root.mobile .toast-btn:active { background: rgba(255, 255, 255, 0.28); }
 :root.mobile .modal { padding: 22px 20px; border-radius: 22px; }
 :root.mobile .modal .btn { height: 42px; padding: 0 22px; }
 </style>

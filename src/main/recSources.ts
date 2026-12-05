@@ -413,6 +413,7 @@ const formatWyRawSongs = (rawSongs: any[]): any[] => {
     }
     types.reverse()
 
+    const pop = Number(item.pop ?? item.popularity ?? 0)
     out.push({
       source: 'wy',
       songmid: item.id,
@@ -424,6 +425,7 @@ const formatWyRawSongs = (rawSongs: any[]): any[] => {
       img: album.picUrl ?? '',
       types,
       _types,
+      ...(Number.isFinite(pop) && pop > 0 ? { _pop: pop } : {}),
     })
   }
   return normSongs(out)
@@ -517,6 +519,11 @@ export const fetchWyPlaylistTracks = async(id: string | number, cap = 100): Prom
     const trackIds = (body.playlist.trackIds ?? []).map((t: any) => t?.id).filter(Boolean)
     const tracks = body.playlist.tracks ?? []
     const privileges = body.privileges ?? []
+    const popByMid = new Map<string, number>()
+    for (const t of tracks) {
+      const pop = Number(t?.pop ?? t?.popularity ?? 0)
+      if (t?.id && Number.isFinite(pop) && pop > 0) popByMid.set(String(t.id), pop)
+    }
 
     let list: any[]
     if (tracks.length >= Math.min(cap, trackIds.length) && privileges.length >= tracks.length) {
@@ -527,6 +534,12 @@ export const fetchWyPlaylistTracks = async(id: string | number, cap = 100): Prom
       else {
         const detail: any = await wyLimit(() => withTimeout(wyMusicDetail.getList(ids), 8000))
         list = normSongs(detail?.list ?? [])
+      }
+    }
+    if (popByMid.size) {
+      for (const s of list) {
+        const pop = popByMid.get(String(s.songmid))
+        if (pop) s._pop = pop
       }
     }
     wyPlTrackCache.set(cacheKey, list)
@@ -680,7 +693,20 @@ const txArtistTopSongs = async(artistName: string): Promise<any[]> => {
   const songList: any[] = resp?.body?.req?.data?.songList ?? []
   const rawTracks = songList.map(x => x?.songInfo).filter(Boolean)
   const safeTracks = sanitizeTxTracks(rawTracks)
-  return normSongs(rawSdk.tx.songList.filterListDetail(safeTracks))
+  const list = normSongs(rawSdk.tx.songList.filterListDetail(safeTracks))
+  for (const raw of safeTracks) {
+    const normed = list.find(s => s.songmid === raw.mid)
+    const mk = normed ? nameKey(normed) : ''
+    if (!mk) continue
+    recordTxMeta(mk, {
+      language: typeof raw.language === 'number' ? raw.language : undefined,
+      genre: typeof raw.genre === 'number' ? raw.genre : undefined,
+      time_public: typeof raw.time_public === 'string' && raw.time_public ? raw.time_public : undefined,
+      bpm: typeof raw.bpm === 'number' ? raw.bpm : undefined,
+      singerMids: raw.singer.map((s: any) => s?.mid).filter(Boolean),
+    }, raw.singer)
+  }
+  return list
 }
 
 export const sortSourcesByPreference = (scores: Record<string, number>, allowed = ['wy', 'tx', 'kw', 'kg', 'mg']): string[] =>

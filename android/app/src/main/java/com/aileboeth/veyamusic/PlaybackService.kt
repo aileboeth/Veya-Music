@@ -51,12 +51,14 @@ class PlaybackService : MediaLibraryService() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        likedShown = PlayerHub.notifyInfo().liked
+        val info = PlayerHub.notifyInfo()
+        likedShown = info.liked
+        canDislikeShown = info.canDislike
         val wrapped = JsPlayer(PlayerHub.player)
         jsPlayer = wrapped
         session = MediaLibrarySession.Builder(this, wrapped, callback)
             .setSessionActivity(open)
-            .setMediaButtonPreferences(buttons(likedShown))
+            .setMediaButtonPreferences(buttons(likedShown, canDislikeShown))
             .build()
         ensureChannel()
         // 播放出错进入 STATE_IDLE 后仍保留通知与前台服务状态，避免重试/换源瞬间掉出前台服务
@@ -64,7 +66,9 @@ class PlaybackService : MediaLibraryService() {
         // 标准媒体通知：vivo / 小米 / 原生 Android 都按自己系统的样式画（封面、歌名、按钮），和其他音乐 App 一致
         setMediaNotificationProvider(
             object : DefaultMediaNotificationProvider(this, { 1001 }, CHANNEL, R.string.playback_channel) {
-                // 按钮顺序和常见音乐 App 一致：爱心、上一首、播放暂停、下一首、词
+                // 按钮顺序：
+                // - 普通曲目：爱心、上一首、播放暂停、下一首、词
+                // - 推荐曲目（canDislike=true）：爱心、上一首、播放暂停、下一首、不喜欢（支持第 3 扩展槽位时再显示词）
                 override fun getMediaButtons(
                     session: MediaSession,
                     playerCommands: Player.Commands,
@@ -102,22 +106,31 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * 「喜欢」和「桌面歌词」两个自定义按钮：通知卡片、锁屏、手表 / 车机上显示在上一首、下一首两边
-     * （和汽水音乐、QQ 音乐的卡片一样：爱心、上一首、播放暂停、下一首、词）
+     * 通知卡片 / 锁屏 / 手表 / 车机自定义按钮（必须保持默认 slot，不要用 SLOT_*_SECONDARY，否则在 vivo/Android 系统卡片上消失）：
+     * - canDislike == false：喜欢 + 桌面歌词（爱心、上一首、播放暂停、下一首、词）
+     * - canDislike == true：喜欢 + 不喜欢 + 桌面歌词（前 2 个扩展槽位稳占喜欢与不喜欢，支持第 3 个扩展按钮的平台再展示词）
      */
     private var likedShown = false
+    private var canDislikeShown = false
 
-    private fun buttons(liked: Boolean): ImmutableList<CommandButton> = ImmutableList.of(
-        CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+    private fun buttons(liked: Boolean, canDislike: Boolean): ImmutableList<CommandButton> {
+        val like = CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
             .setDisplayName(if (liked) "取消喜欢" else "喜欢")
             .setSessionCommand(SessionCommand(ACTION_LIKE, Bundle.EMPTY))
-            .build(),
-        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+            .build()
+        val lyric = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setCustomIconResId(R.drawable.nf_lyric)
             .setDisplayName("桌面歌词")
             .setSessionCommand(SessionCommand(ACTION_LYRIC, Bundle.EMPTY))
-            .build(),
-    )
+            .build()
+        if (!canDislike) return ImmutableList.of(like, lyric)
+        val dislike = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+            .setCustomIconResId(R.drawable.nf_dislike)
+            .setDisplayName("不喜欢")
+            .setSessionCommand(SessionCommand(ACTION_DISLIKE, Bundle.EMPTY))
+            .build()
+        return ImmutableList.of(like, dislike, lyric)
+    }
 
     private fun browseFolder(id: String, title: String): MediaItem = MediaItem.Builder()
         .setMediaId(id)
@@ -155,6 +168,7 @@ class PlaybackService : MediaLibraryService() {
             WebHost.nativeLog("Service", "onConnect pkg=$pkg")
             val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
                 .add(SessionCommand(ACTION_LIKE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_DISLIKE, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_LYRIC, Bundle.EMPTY))
                 .add(SessionCommand(VIVO_ACTION_FAVORITE, Bundle.EMPTY))
                 .add(SessionCommand(VIVO_ACTION_PLAY_MODE, Bundle.EMPTY))
@@ -172,12 +186,29 @@ class PlaybackService : MediaLibraryService() {
             args: Bundle,
         ): ListenableFuture<SessionResult> {
             WebHost.nativeLog("Service", "customCmd=${customCommand.customAction} from=${controller.packageName}")
-            PlayerHub.acquireTransitionLock(15_000L, "custom_cmd")
-            WebHost.keepAliveForPlayback()
             when (customCommand.customAction) {
-                ACTION_LIKE, VIVO_ACTION_FAVORITE -> WebHost.emit("media", JSONObject().put("action", "like"))
-                ACTION_LYRIC -> WebHost.emit("media", JSONObject().put("action", "lyric"))
-                VIVO_ACTION_PLAY_MODE -> WebHost.emit("media", JSONObject().put("action", "cycleMode"))
+                ACTION_LIKE, VIVO_ACTION_FAVORITE -> {
+                    PlayerHub.acquireTransitionLock(15_000L, "custom_cmd")
+                    WebHost.keepAliveForPlayback()
+                    WebHost.emit("media", JSONObject().put("action", "like"))
+                }
+                ACTION_DISLIKE -> {
+                    // 后台/熄屏点「不喜欢」会由 JS 侧 dislikeCurrent 走 prepareSwitch 切下一首并降权：
+                    // 提前进入切歌过渡保活（WakeLock + WifiLock + KeepAliveWebView + 前台服务保活），
+                    // 绝不在原生层调用 ExoPlayer.stop()/clearMediaItems()
+                    PlayerHub.beginTransition(60_000L, "media_dislike")
+                    WebHost.emit("media", JSONObject().put("action", "dislike"))
+                }
+                ACTION_LYRIC -> {
+                    PlayerHub.acquireTransitionLock(15_000L, "custom_cmd")
+                    WebHost.keepAliveForPlayback()
+                    WebHost.emit("media", JSONObject().put("action", "lyric"))
+                }
+                VIVO_ACTION_PLAY_MODE -> {
+                    PlayerHub.acquireTransitionLock(15_000L, "custom_cmd")
+                    WebHost.keepAliveForPlayback()
+                    WebHost.emit("media", JSONObject().put("action", "cycleMode"))
+                }
                 else -> return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
             }
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
@@ -349,12 +380,15 @@ class PlaybackService : MediaLibraryService() {
         try { onUpdateNotification(s, true) } catch (_: Exception) {}
     }
 
-    /** 页面告诉我们「喜欢」状态变了：换爱心图标（系统随之重画通知） */
+    /** 页面告诉我们「喜欢」或「可不喜欢」状态变了：刷新自定义按钮（系统随之重画通知） */
     fun refreshNotification() {
-        val liked = PlayerHub.notifyInfo().liked
-        if (liked == likedShown) return
+        val info = PlayerHub.notifyInfo()
+        val liked = info.liked
+        val canDislike = info.canDislike
+        if (liked == likedShown && canDislike == canDislikeShown) return
         likedShown = liked
-        try { session?.setMediaButtonPreferences(buttons(liked)) } catch (_: Exception) {}
+        canDislikeShown = canDislike
+        try { session?.setMediaButtonPreferences(buttons(liked, canDislike)) } catch (_: Exception) {}
     }
 
     /**
@@ -507,6 +541,7 @@ class PlaybackService : MediaLibraryService() {
         private const val CHANNEL = "veya_playback"
         private const val OLD_CHANNEL = "default_channel_id"
         private const val ACTION_LIKE = "veya.like"
+        private const val ACTION_DISLIKE = "veya.dislike"
         private const val ACTION_LYRIC = "veya.lyric"
 
         const val MEDIA_BROWSER_ACTION = "android.media.browse.MediaBrowserService"

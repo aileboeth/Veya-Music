@@ -293,7 +293,7 @@ export class NativeAudio extends EventTarget {
     this.bridge.cmd('nextQueue', { items })
   }
   /** 通知栏 / 锁屏 / vivo 原子随身听上显示的歌曲信息 */
-  setMeta(meta: { songId?: string, title: string, artist: string, album?: string, artwork?: string, liked?: boolean, lyricOn?: boolean, playMode?: string }) {
+  setMeta(meta: { songId?: string, title: string, artist: string, album?: string, artwork?: string, liked?: boolean, lyricOn?: boolean, playMode?: string, canDislike?: boolean }) {
     this.bridge.cmd('meta', meta)
   }
   /** 同步播放模式给原生 MediaSession */

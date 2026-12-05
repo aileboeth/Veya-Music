@@ -1,12 +1,12 @@
 // 同步的数据范围：每一类数据怎样变成同步记录（project），以及收到别的设备的记录后怎样写回本地（apply）
 //
 // 记录键：
-//   L/<歌单id>                 歌单信息 { n 名称, c 创建时间, src/sid 来源, rm 删掉的歌, p 排序位置 }
+//   L/<歌单id>                 歌单信息 { n 名称, c 创建时间, src/sid 来源, rm 删掉的歌, ec 不加入舒适, er 不参与推荐, p 排序位置 }
 //   S/<歌单id>/<歌曲id>        歌单里的一首歌 { s 歌曲, p 排序位置 }
 //   T/<设备id>/<歌曲id>        某台设备上一首歌的听歌统计（每台设备只写自己的，推荐时加在一起）
 //   D/<歌曲id>  DS/<歌手>      不喜欢的歌 / 歌手
 //   H                          搜索历史        Y   每日推荐（同一天各设备看到同一份）
-//   R                          推荐曝光/探索冷却记忆（去重合并，上限 250 首 + 30 桶）
+//   R                          推荐曝光/探索冷却/四层负向记忆（去重合并，向后兼容旧版）
 //   G/<设置项>                 设置（只同步和设备无关的几项）
 //   U/<音源id>  X/<音源id>     音源脚本的信息 / 脚本内容
 import crypto from 'crypto'
@@ -61,7 +61,7 @@ const lists: Domain = {
     const lp = assignPositions(valid.map(l => l.id), new Map(valid.map(l => [l.id, ctx.pos(listKey(l.id))]).filter(([, p]) => p !== undefined) as Array<[string, number]>))
     for (const l of valid) {
       const lk = listKey(l.id)
-      const listVal: any = { n: String(l.name ?? ''), c: l.createdAt ?? 0, src: l.source || undefined, sid: l.sourceListId || undefined, rm: l.removed?.length ? l.removed : undefined, ec: l.excludeComfort && l.id != 'love' ? 1 : undefined, p: lp.get(l.id) }
+      const listVal: any = { n: String(l.name ?? ''), c: l.createdAt ?? 0, src: l.source || undefined, sid: l.sourceListId || undefined, rm: l.removed?.length ? l.removed : undefined, ec: l.excludeComfort && l.id != 'love' ? 1 : undefined, er: l.excludeRecommend && l.id != 'love' ? 1 : undefined, p: lp.get(l.id) }
       if (lk.startsWith('L/#')) listVal.id = l.id
       out.set(lk, { v: listVal })
       const seen = new Set<string>()
@@ -74,7 +74,7 @@ const lists: Domain = {
       }
       const sp = assignPositions(ids, old)
       for (const s of songs) {
-        const { _reason, _playedAt, _rec, _revisit, _bucketId, _comfort, ...song } = s
+        const { _reason, _playedAt, _rec, _revisit, _bucketId, _bucketIds, _comfort, _channel, _seedKey, _playlistId, _pop, ...song } = s
         out.set(songKey(l.id, s.id), { v: { s: song, p: sp.get(s.id) } })
       }
     }
@@ -114,6 +114,8 @@ const lists: Domain = {
         else delete l.removed
         if (v.ec && id != 'love') l.excludeComfort = true
         else delete l.excludeComfort
+        if (v.er && id != 'love') l.excludeRecommend = true
+        else delete l.excludeRecommend
         reorder = true
       } else if (k.startsWith('S/')) {
         const [lidPart, sidPart] = k.slice(2).split('/')
@@ -277,7 +279,8 @@ const single = (id: string, key: string, storeKey: string, group: Group): Domain
   },
 })
 
-// ---------------- 推荐曝光 / 探索记忆 ----------------
+// ---------------- 推荐曝光 / 探索记忆 / 四层负向画像 ----------------
+const REC_DAY = 86400_000
 const mergeTsMap = (a: any, b: any, cap: number): Record<string, number> => {
   const merged = new Map<string, number>()
   for (const src of [a, b]) {
@@ -291,10 +294,55 @@ const mergeTsMap = (a: any, b: any, cap: number): Record<string, number> => {
   const entries = [...merged.entries()].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).slice(0, cap)
   return Object.fromEntries(entries)
 }
+const mergeWeightedMap = (a: any, b: any, cap: number, halfLifeMs: number): Record<string, { w: number, t: number }> => {
+  const merged = new Map<string, { w: number, t: number }>()
+  for (const src of [a, b]) {
+    if (!isObj(src)) continue
+    for (const [k, raw] of Object.entries<any>(src)) {
+      if (!k || !isObj(raw)) continue
+      const w = raw.w
+      const t = raw.t
+      if (typeof w != 'number' || !Number.isFinite(w) || w <= 0) continue
+      if (typeof t != 'number' || !Number.isFinite(t) || t <= 0) continue
+      const prev = merged.get(k)
+      if (!prev) {
+        merged.set(k, { w: Number(w.toFixed(4)), t })
+      } else {
+        const refT = Math.max(prev.t, t)
+        const effPrev = prev.w * Math.pow(0.5, (refT - prev.t) / halfLifeMs)
+        const effNext = w * Math.pow(0.5, (refT - t) / halfLifeMs)
+        merged.set(k, { w: Number(Math.max(effPrev, effNext).toFixed(4)), t: refT })
+      }
+    }
+  }
+  if (!merged.size) return {}
+  let maxT = 0
+  for (const v of merged.values()) if (v.t > maxT) maxT = v.t
+  const effOf = (v: { w: number, t: number }) => v.w * Math.pow(0.5, Math.max(0, maxT - v.t) / halfLifeMs)
+  const entries = [...merged.entries()]
+    .sort((x, y) => effOf(y[1]) - effOf(x[1]) || y[1].t - x[1].t || (x[0] < y[0] ? -1 : 1))
+    .slice(0, cap)
+  return Object.fromEntries(entries)
+}
+const emptyRecMem = () => ({
+  shown: {},
+  explored: {},
+  dislikedBuckets: {},
+  negBuckets: {},
+  negSingers: {},
+  negSeeds: {},
+  negPlaylists: {},
+  negNeighbors: {},
+})
 const normalizeRecMem = (raw: any) => ({
   shown: mergeTsMap(raw?.shown, null, 250),
   explored: mergeTsMap(raw?.explored, null, 30),
   dislikedBuckets: mergeTsMap(raw?.dislikedBuckets, null, 30),
+  negBuckets: mergeWeightedMap(raw?.negBuckets, null, 40, 21 * REC_DAY),
+  negSingers: mergeWeightedMap(raw?.negSingers, null, 100, 30 * REC_DAY),
+  negSeeds: mergeWeightedMap(raw?.negSeeds, null, 80, 14 * REC_DAY),
+  negPlaylists: mergeWeightedMap(raw?.negPlaylists, null, 80, 30 * REC_DAY),
+  negNeighbors: mergeWeightedMap(raw?.negNeighbors, null, 400, 21 * REC_DAY),
 })
 const recMemoryDomain: Domain = {
   id: 'recMemory',
@@ -306,7 +354,16 @@ const recMemoryDomain: Domain = {
     const out = new Map<string, ProjEntry>()
     if (!isObj(raw)) return out
     const v = normalizeRecMem(raw)
-    if (Object.keys(v.shown).length || Object.keys(v.explored).length || Object.keys(v.dislikedBuckets).length) {
+    if (
+      Object.keys(v.shown).length ||
+      Object.keys(v.explored).length ||
+      Object.keys(v.dislikedBuckets).length ||
+      Object.keys(v.negBuckets).length ||
+      Object.keys(v.negSingers).length ||
+      Object.keys(v.negSeeds).length ||
+      Object.keys(v.negPlaylists).length ||
+      Object.keys(v.negNeighbors).length
+    ) {
       out.set('R', { v })
     }
     return out
@@ -315,14 +372,19 @@ const recMemoryDomain: Domain = {
     const last = changes.filter(c => c.k == 'R').pop()
     if (!last) return []
     if (last.v == null) {
-      save('recMemory', { shown: {}, explored: {}, dislikedBuckets: {} })
+      save('recMemory', emptyRecMem())
       return ['recMemory']
     }
-    const local = load<any>('recMemory', { shown: {}, explored: {}, dislikedBuckets: {} }) ?? {}
+    const local = load<any>('recMemory', emptyRecMem()) ?? {}
     const merged = {
       shown: mergeTsMap(local.shown, last.v?.shown, 250),
       explored: mergeTsMap(local.explored, last.v?.explored, 30),
       dislikedBuckets: mergeTsMap(local.dislikedBuckets, last.v?.dislikedBuckets, 30),
+      negBuckets: mergeWeightedMap(local.negBuckets, last.v?.negBuckets, 40, 21 * REC_DAY),
+      negSingers: mergeWeightedMap(local.negSingers, last.v?.negSingers, 100, 30 * REC_DAY),
+      negSeeds: mergeWeightedMap(local.negSeeds, last.v?.negSeeds, 80, 14 * REC_DAY),
+      negPlaylists: mergeWeightedMap(local.negPlaylists, last.v?.negPlaylists, 80, 30 * REC_DAY),
+      negNeighbors: mergeWeightedMap(local.negNeighbors, last.v?.negNeighbors, 400, 21 * REC_DAY),
     }
     save('recMemory', merged)
     return ['recMemory']

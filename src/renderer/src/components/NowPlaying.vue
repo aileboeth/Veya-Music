@@ -3,7 +3,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { on, qualityName, sourceName, thumb } from '../api'
 import { isLoved, toggleLove } from '../lists'
-import { dislikeCurrent, getTime, player, seek, startRadio, switchRadioMode } from '../player'
+import { dislikeCurrent, getTime, isDislikeable, player, seek, startRadio, switchRadioMode } from '../player'
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { download } from '../songMenu'
 import { go, pickListFor } from '../ui'
@@ -108,15 +108,8 @@ const searchSinger = () => {
   go('search', { text: player.song.singer.split(/、|&/)[0] })
 }
 
-const COMFORT_REASONS = new Set(['我喜欢', '曲库重温', '好久没听的爱歌'])
 const activeRadioMode = computed<RecMode>(() => player.radioMode ?? settings.recMode ?? 'recommend')
-const canDislike = computed(() => {
-  const s = player.song
-  if (!s || s._comfort || s._revisit) return false
-  if (player.radio && player.radioMode === 'comfort') return false
-  if (s._reason && COMFORT_REASONS.has(s._reason)) return false
-  return (player.radio && player.radioMode !== 'comfort') || !!s._rec || !!s._reason || player.source?.type == 'daily'
-})
+const canDislike = computed(() => isDislikeable(player.song))
 </script>
 
 <template>
@@ -162,7 +155,7 @@ const canDislike = computed(() => {
           </div>
           <div class="acts">
             <button class="icon-btn" :class="{ loved: isLoved(player.song) }" title="喜欢" @click="toggleLove(player.song)"><Icon :name="isLoved(player.song) ? 'heart-fill' : 'heart'" :size="21" /></button>
-            <button v-if="canDislike" class="icon-btn dislike" title="不喜欢这首" @click="dislikeCurrent(false)"><Icon name="ban" :size="20" /></button>
+            <button v-if="canDislike" class="icon-btn dislike" title="不喜欢，切下一首并减少此类推荐" @click="dislikeCurrent(false)"><Icon name="thumb-down" :size="20" /></button>
             <button class="icon-btn" title="添加到歌单" @click="pickListFor([player.song])"><Icon name="plus" :size="21" /></button>
             <button class="icon-btn" title="下载" @click="download([player.song])"><Icon name="download" :size="21" /></button>
             <button class="icon-btn" title="相似歌曲电台" @click="startRadio(player.song)"><Icon name="radio" :size="21" /></button>
