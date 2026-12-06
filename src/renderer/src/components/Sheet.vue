@@ -43,6 +43,11 @@ onBeforeUnmount(() => detach?.())
 
 :root.mobile .sheet-mask { align-items: flex-end; }
 :root.mobile .sheet { width: 100%; max-width: none; max-height: 86vh; border-radius: 22px 22px 0 0; padding: 8px 16px calc(var(--safe-bottom, 0px) + 16px); border-left: 0; border-right: 0; border-bottom: 0; overscroll-behavior: contain; }
-:root.mobile .grip { display: block; width: 38px; height: 4px; border-radius: 2px; background: var(--text3); opacity: .5; margin: 4px auto 10px; box-shadow: 0 0 0 14px transparent; }
+:root.mobile .grip { display: block; position: relative; width: 38px; height: 4px; border-radius: 2px; background: var(--text3); opacity: .5; margin: 4px auto 10px; }
+/* 把手本身只有 4px 高：用伪元素把能按住的范围扩大（box-shadow 不参与点击命中） */
+:root.mobile .grip::before { content: ''; position: absolute; inset: -12px -40px; }
+@media (prefers-reduced-motion: reduce) {
+  .sheet-enter-active .sheet, .sheet-leave-active .sheet { transition: none; }
+}
 :root.mobile .sheet-enter-from .sheet, :root.mobile .sheet-leave-to .sheet { transform: translateY(100%); }
 </style>

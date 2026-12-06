@@ -52,17 +52,28 @@ onBeforeUnmount(() => ro?.disconnect())
 // 打开时这一屏的行交错弹入；播完就摘掉，之后滚动 / 增删不再重播
 const entering = ref(false)
 let enterTimer: ReturnType<typeof setTimeout> | undefined
-watch(() => player.showQueue, show => {
+/** 定位到正在播放之后的位置：用户从这里滚开，就结束入场（不然新滚进来的行要空白等延迟） */
+let enterScroll = 0
+const stopEnter = () => {
   clearTimeout(enterTimer)
   entering.value = false
+}
+watch(() => player.showQueue, show => {
+  stopEnter()
   if (!show) return
   scrollTop.value = 0
   void nextTick(() => {
     locate()
+    enterScroll = scroller.value?.scrollTop ?? 0
     entering.value = true
-    enterTimer = setTimeout(() => { entering.value = false }, 24 * 32 + 900)
+    enterTimer = setTimeout(stopEnter, 24 * 32 + 900)
   })
 })
+const onScroll = () => {
+  if (!scroller.value) return
+  scrollTop.value = scroller.value.scrollTop
+  if (entering.value && Math.abs(scrollTop.value - enterScroll) > ROW_H / 2) stopEnter()
+}
 onBeforeUnmount(() => clearTimeout(enterTimer))
 
 const gotoSource = () => {
@@ -126,7 +137,7 @@ const canDislikeRow = (song: Song) => {
         </div>
         <div class="rb-desc ellipsis">{{ activeModeMeta.desc }}</div>
       </div>
-      <div ref="scroller" class="scroll" @scroll.passive="scrollTop = scroller!.scrollTop">
+      <div ref="scroller" class="scroll" @scroll.passive="onScroll">
         <div :style="{ height: player.queue.length * ROW_H + 'px', position: 'relative' }">
           <div class="rows" :class="{ 'stagger-in': entering }" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
             <div

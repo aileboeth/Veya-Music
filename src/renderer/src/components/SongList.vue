@@ -45,10 +45,17 @@ const filtered = computed(() => {
 // 列表第一次出现（或从空变成有歌）时，可见的几行交错弹入；之后滚动新出现的行不再播放
 const entering = ref(false)
 let enterTimer: any = null
+/** 入场开始时（或程序定位后）的滚动位置：用户从这里滚开了，新滚进来的行就不该再等着弹入 */
+let enterScroll = 0
+const stopEnter = () => {
+  clearTimeout(enterTimer)
+  entering.value = false
+}
 const playEnter = () => {
   clearTimeout(enterTimer)
   entering.value = true
-  enterTimer = setTimeout(() => { entering.value = false }, 24 * 32 + 900)
+  enterTimer = setTimeout(stopEnter, 24 * 32 + 900)
+  void nextTick(() => { enterScroll = scroller.value?.scrollTop ?? 0 })
 }
 watch(() => props.songs.length > 0, has => { if (has) playEnter() }, { immediate: true })
 onBeforeUnmount(() => clearTimeout(enterTimer))
@@ -81,7 +88,12 @@ const measure = () => {
   viewH.value = sc.clientHeight
   listTop.value = body.value.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop
 }
-const onScroll = () => { if (scroller.value) scrollTop.value = scroller.value.scrollTop }
+const onScroll = () => {
+  if (!scroller.value) return
+  scrollTop.value = scroller.value.scrollTop
+  // 入场还没播完就开始滚：立刻结束入场，否则新出现的行会按延迟空白一阵再闪出来
+  if (entering.value && Math.abs(scrollTop.value - enterScroll) > ROW_H / 2) stopEnter()
+}
 
 let ro: ResizeObserver | null = null
 onMounted(() => {
@@ -109,7 +121,10 @@ const locate = (smooth = true) => {
     const pos = playingPos.value
     if (!sc || pos < 0) return
     const top = Math.max(0, listTop.value + pos * ROW_H - viewH.value / 2 + ROW_H / 2)
-    sc.scrollTo({ top, behavior: smooth && Math.abs(top - sc.scrollTop) < 6000 ? 'smooth' : 'auto' })
+    const instant = !(smooth && Math.abs(top - sc.scrollTop) < 6000)
+    sc.scrollTo({ top, behavior: instant ? 'auto' : 'smooth' })
+    // 打开时自动定位到正在播放：这一跳不算用户在滚，定位后的这一屏照常弹入
+    if (instant) enterScroll = sc.scrollTop
     flashId.value = player.song!.id
     setTimeout(() => { flashId.value = '' }, 1800)
   })

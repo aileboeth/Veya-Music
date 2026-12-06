@@ -3,17 +3,22 @@
 import { computed } from 'vue'
 
 const props = defineProps<{ value: number }>()
+/** 只显示非负整数；NaN / Infinity / 超大数（String 会变成科学计数法）都兜成能显示的值 */
+const shown = computed(() => {
+  const v = Math.round(Number(props.value))
+  return Number.isFinite(v) ? Math.min(Math.max(0, v), Number.MAX_SAFE_INTEGER) : 0
+})
 /** 从个位往左编号，位数变化时已有的位不会重建、能接着滚 */
 const digits = computed(() => {
-  const s = String(Math.max(0, Math.round(props.value || 0)))
+  const s = String(shown.value)
   return [...s].map((d, i) => ({ key: s.length - i, d: +d }))
 })
 </script>
 
 <template>
-  <span class="odo" :aria-label="String(Math.round(value || 0))">
+  <span class="odo" role="img" :aria-label="String(shown)">
     <TransitionGroup name="odo-col">
-      <span v-for="c in digits" :key="c.key" class="col">
+      <span v-for="c in digits" :key="c.key" class="col" aria-hidden="true">
         <span class="strip" :style="{ transform: `translateY(${-c.d * 10}%)` }"><i v-for="n in 10" :key="n">{{ n - 1 }}</i></span>
       </span>
     </TransitionGroup>
@@ -30,5 +35,5 @@ const digits = computed(() => {
 .strip i { display: block; height: 1em; font-style: normal; }
 .odo-col-enter-active, .odo-col-leave-active { transition: width .3s, opacity .3s; }
 .odo-col-enter-from, .odo-col-leave-to { width: 0; opacity: 0; }
-@media (prefers-reduced-motion: reduce) { .strip { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .strip, .odo-col-enter-active, .odo-col-leave-active { transition: none; } }
 </style>

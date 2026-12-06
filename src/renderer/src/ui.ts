@@ -124,7 +124,11 @@ export const openMenu = (e: MouseEvent | { x: number, y: number }, items: MenuIt
   menu.anchor = opts.anchor ?? null
   menu.show = true
 }
-export const closeMenu = () => { menu.show = false }
+export const closeMenu = () => {
+  menu.show = false
+  // 不再拿着已经可能卸载的按钮节点（形变缩回用的是 Overlays 自己记下的那个）
+  menu.anchor = null
+}
 
 // ---------- 底部弹出面板（手机版：定时关闭、设备、播放页的更多操作） ----------
 export const sheet = reactive({ show: '' as '' | 'sleep' | 'devices' | 'npmore' })

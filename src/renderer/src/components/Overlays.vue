@@ -1,10 +1,10 @@
 <script setup lang="ts">
 // 全局弹层：轻提示、右键菜单、对话框、「添加到歌单」
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { addSongs, createList, lists } from '../lists'
 import { closeDialog, closeMenu, dialog, dismissToast, listPicker, menu, toast, toasts, type MenuItem, type ToastAction } from '../ui'
 import { isAndroid } from '../platform'
-import { attachSheetDrag, morph, rectOf, reducedMotion } from '../motion'
+import { attachSheetDrag, cancelMorph, morph, rectOf, reducedMotion } from '../motion'
 import Icon from './Icon.vue'
 
 // ----- 右键菜单：防止超出窗口；从胶囊按钮打开时，胶囊流体形变成面板，关闭时再缩回胶囊 -----
@@ -18,7 +18,9 @@ let morphAnchor: HTMLElement | null = null
 let morphSeq = 0
 const MENU_RADIUS = 12
 const resetInline = (el: HTMLElement) => {
-  for (const k of ['width', 'height', 'borderRadius', 'minWidth', 'overflow'] as const) el.style[k] = ''
+  for (const k of ['width', 'height', 'borderRadius', 'minWidth', 'overflow', 'transform', 'transformOrigin'] as const) el.style[k] = ''
+  // 手机上菜单是贴底的抽屉，位置全靠 CSS；电脑上 left / top 下面马上会重新写
+  if (isAndroid) el.style.left = el.style.top = ''
   if (innerEl.value) innerEl.value.style.opacity = ''
 }
 const restoreAnchor = () => {
@@ -27,6 +29,8 @@ const restoreAnchor = () => {
 }
 watch(() => [menu.show, menu.x, menu.y], async() => {
   const seq = ++morphSeq
+  // 上一次的形变（例如胶囊菜单正在缩回）还在跑：先停掉，不然它的弹簧会把新菜单拽回旧胶囊那里
+  cancelMorph(menuEl.value)
   if (!menu.show) {
     // 关闭：从面板缩回到胶囊，再卸载
     const el = menuEl.value
@@ -51,6 +55,8 @@ watch(() => [menu.show, menu.x, menu.y], async() => {
   const el = menuEl.value
   if (!el || seq != morphSeq) return
   resetInline(el)
+  // 手机：底部抽屉，不按点击位置摆
+  if (isAndroid) return
   const { offsetWidth: w, offsetHeight: h } = el
   const x = Math.max(8, Math.min(menu.x, window.innerWidth - w - 8))
   const y = Math.max(8, Math.min(menu.y, window.innerHeight - h - 8))
@@ -71,6 +77,11 @@ watch(menuEl, el => {
   detachDrag?.()
   detachDrag = null
   if (el && isAndroid) detachDrag = attachSheetDrag(el, closeMenu, { handle: '.grip' })
+})
+onBeforeUnmount(() => {
+  detachDrag?.()
+  cancelMorph(menuEl.value)
+  restoreAnchor()
 })
 const runItem = (item: MenuItem) => {
   if (item.disabled) return
@@ -246,7 +257,9 @@ const runToastAction = (id: number, act: ToastAction) => {
 .menu.sheet .item { height: 50px; font-size: 15.5px; gap: 12px; padding: 0 12px; }
 .menu.sheet .item:hover { background: none; color: inherit; }
 .menu.sheet .item:active { background: var(--active); }
-.menu.sheet .grip { width: 38px; height: 4px; border-radius: 2px; background: var(--text3); opacity: .5; margin: 6px auto 8px; }
+.menu.sheet .grip { position: relative; width: 38px; height: 4px; border-radius: 2px; background: var(--text3); opacity: .5; margin: 6px auto 8px; }
+/* 把手本身只有 4px 高：用伪元素把能按住的范围扩大（box-shadow 不参与点击命中） */
+.menu.sheet .grip::before { content: ''; position: absolute; inset: -12px -40px; }
 .msheet-enter-active, .msheet-leave-active { transition: transform .24s cubic-bezier(.2, .8, .2, 1); }
 .msheet-enter-from, .msheet-leave-to { transform: translateY(100%); }
 :root.mobile .toasts { bottom: calc(var(--safe-bottom, 0px) + 150px); padding: 0 14px; }

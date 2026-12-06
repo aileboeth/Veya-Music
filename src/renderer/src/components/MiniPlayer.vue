@@ -111,7 +111,7 @@ const onCancel = () => {
 .sub { font-size: 12px; color: var(--text3); margin-top: 2px; }
 .dislike { width: 34px; height: 34px; border-radius: 50%; color: var(--text2); }
 .dislike:active { color: var(--danger); background: rgba(229, 72, 77, 0.12); }
-.play { position: relative; width: 40px; height: 40px; flex: none; display: flex; align-items: center; justify-content: center; color: var(--accent); }
+.play { position: relative; width: 40px; height: 40px; flex: none; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: var(--accent); }
 .ring { position: absolute; inset: 0; transform: rotate(-90deg); }
 .ring circle { fill: none; stroke-width: 2.6; }
 .ring .track { stroke: var(--border); }

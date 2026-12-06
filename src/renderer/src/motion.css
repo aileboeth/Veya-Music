@@ -46,8 +46,12 @@
 :is(.stagger-in, .card-grid, .rise-in) > :nth-child(13) { --i: 12; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(14) { --i: 13; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(15) { --i: 14; }
 :is(.stagger-in, .card-grid, .rise-in) > :nth-child(16) { --i: 15; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(17) { --i: 16; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(18) { --i: 17; }
 :is(.stagger-in, .card-grid, .rise-in) > :nth-child(19) { --i: 18; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(20) { --i: 19; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(21) { --i: 20; }
-.rise-in > :nth-child(n+25) { --i: 14; }
 :is(.stagger-in, .card-grid, .rise-in) > :nth-child(22) { --i: 21; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(23) { --i: 22; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(24) { --i: 23; }
+/* 第 25 项起不再回绕到 --i: 0（那样会比前面的项先弹出来）：
+   页面级入场封顶到最后一档；列表行排在第 24 行之后；卡片网格往后是「加载更多」追加的，直接出现，不空等 */
+.rise-in > :nth-child(n+25) { --i: 14; }
+.stagger-in > :nth-child(n+25) { --i: 24; }
+.card-grid > :nth-child(n+25) { animation: none; }
 
 /* ---------- 正在播放的大卡：旋转渐变描边 ---------- */
 @property --veya-ang { syntax: '<angle>'; inherits: false; initial-value: 0deg; }

@@ -150,11 +150,23 @@ export const vTilt: Directive<HTMLElement, { max?: number, lift?: number } | und
     const max = binding.value?.max ?? 9
     const liftPx = binding.value?.lift ?? 4
     let vals = { rx: 0, ry: 0, lift: 0 }
-    let queued = false
+    let raf = 0
+    const springs = () => [st.rx, st.ry, st.lift, st.sheen]
+    /** 立刻归位：KeepAlive 把页面摘下来、窗口失焦时用，不留倾斜和流光 */
+    const reset = () => {
+      for (const s of springs()) s.stop()
+      st.touchDown = false
+      vals = { rx: 0, ry: 0, lift: 0 }
+      for (const s of springs()) { s.x = 0; s.target = 0; s.v = 0 }
+      el.style.setProperty('--sheen', '0')
+      el.style.transform = ''
+      el.classList.remove('tilting')
+    }
     const render = () => {
-      queued = false
+      raf = 0
+      if (!el.isConnected) return reset()
       const { rx, ry, lift } = vals
-      if (Math.abs(rx) < 0.01 && Math.abs(ry) < 0.01 && lift < 0.002 && !st.lift.moving && !st.rx.moving) {
+      if (Math.abs(rx) < 0.01 && Math.abs(ry) < 0.01 && lift < 0.002 && !st.lift.moving && !st.rx.moving && !st.ry.moving) {
         el.style.transform = ''
         el.classList.remove('tilting')
         return
@@ -162,7 +174,7 @@ export const vTilt: Directive<HTMLElement, { max?: number, lift?: number } | und
       el.classList.add('tilting')
       el.style.transform = `perspective(900px) translateY(${(-liftPx * lift).toFixed(2)}px) rotateX(${rx.toFixed(3)}deg) rotateY(${ry.toFixed(3)}deg)`
     }
-    const queue = () => { if (!queued) { queued = true; requestAnimationFrame(render) } }
+    const queue = () => { if (!raf) raf = requestAnimationFrame(render) }
     const st: TiltState = {
       rx: new Spring(0, x => { vals.rx = x; queue() }),
       ry: new Spring(0, x => { vals.ry = x; queue() }),
@@ -173,7 +185,7 @@ export const vTilt: Directive<HTMLElement, { max?: number, lift?: number } | und
     }
     // 跟随：硬一点、阻尼大，紧跟指针；回正：软一点、阻尼小，带一两下回弹
     const FOLLOW = { stiffness: 520, damping: 42 }
-    const SETTLE = { stiffness: 170, damping: 11 }
+    const SETTLE = { stiffness: 170, damping: 15 }
     const follow = (e: PointerEvent) => {
       const r = el.getBoundingClientRect()
       if (!r.width || !r.height) return
@@ -203,18 +215,27 @@ export const vTilt: Directive<HTMLElement, { max?: number, lift?: number } | und
       follow(e)
     }
     const onUp = (e: PointerEvent) => { if (e.pointerType != 'mouse') settle() }
+    // 点进详情页时卡片所在的页面会被 KeepAlive 摘掉，收不到 pointerleave：点下去就开始回正
+    const onClick = () => settle()
+    const onBlur = () => reset()
     el.addEventListener('pointermove', onMove, { passive: true })
     el.addEventListener('pointerdown', onDown, { passive: true })
     el.addEventListener('pointerup', onUp, { passive: true })
     el.addEventListener('pointercancel', settle, { passive: true })
     el.addEventListener('pointerleave', settle, { passive: true })
+    el.addEventListener('click', onClick, { passive: true })
+    window.addEventListener('blur', onBlur)
     st.off = () => {
       el.removeEventListener('pointermove', onMove)
       el.removeEventListener('pointerdown', onDown)
       el.removeEventListener('pointerup', onUp)
       el.removeEventListener('pointercancel', settle)
       el.removeEventListener('pointerleave', settle)
-      for (const s of [st.rx, st.ry, st.lift, st.sheen]) s.stop()
+      el.removeEventListener('click', onClick)
+      window.removeEventListener('blur', onBlur)
+      for (const s of springs()) s.stop()
+      if (raf) cancelAnimationFrame(raf)
+      raf = 0
     }
     el.classList.add('tilt')
     tilts.set(el, st)
@@ -240,16 +261,42 @@ export interface FlyOpts {
 
 const visibleTarget = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)].find(el => el.isConnected && el.getClientRects().length > 0) ?? null
 
+interface LayoutBox { left: number, top: number, width: number, height: number, angle: number }
+/**
+ * 元素「没转过」时的框：旋转中的圆形封面（唱片模式、迷你条）getBoundingClientRect 拿到的是转过后的外接框，
+ * 45° 时会大 √2 倍。用中心点 + 布局尺寸 × 自身缩放还原，另外把当前转角带出来，让替身从这个角度转回 0
+ */
+const layoutBox = (el: HTMLElement): LayoutBox => {
+  const r = el.getBoundingClientRect()
+  const t = getComputedStyle(el).transform
+  let scale = 1
+  let angle = 0
+  if (t && t != 'none') {
+    const m = new DOMMatrixReadOnly(t)
+    scale = Math.hypot(m.a, m.b) || 1
+    angle = Math.atan2(m.b, m.a) * 180 / Math.PI
+  }
+  const w = el.offsetWidth ? el.offsetWidth * scale : r.width
+  const h = el.offsetHeight ? el.offsetHeight * scale : r.height
+  const cx = r.left + r.width / 2
+  const cy = r.top + r.height / 2
+  return { left: cx - w / 2, top: cy - h / 2, width: w, height: h, angle }
+}
+
+/** 正在飞的那一次：新的一次开始时先把它收掉（快速开关播放页时两次飞行互相打架） */
+let activeFlight: (() => void) | null = null
+
 /**
  * 从 from 的位置飞一个封面替身到 target 上。navigate() 负责切页面 / 打开面板（同步或返回 Promise）。
  * 目标用选择器找（KeepAlive 缓存的页面不在文档里，找到的就是当前这一页的）。
  */
 export const flyShared = async(from: HTMLElement | null, targetSel: string, navigate: () => unknown, opts: FlyOpts = {}) => {
+  activeFlight?.()
   if (!from || reducedMotion() || !from.isConnected) {
     await navigate()
     return
   }
-  const r0 = from.getBoundingClientRect()
+  const r0 = layoutBox(from)
   if (!r0.width || !r0.height) {
     await navigate()
     return
@@ -258,35 +305,57 @@ export const flyShared = async(from: HTMLElement | null, targetSel: string, navi
   const r0radius = opts.fromRadius ?? (parseFloat(getComputedStyle(from).borderTopLeftRadius) || 10)
   Object.assign(clone.style, {
     position: 'fixed', left: `${r0.left}px`, top: `${r0.top}px`, width: `${r0.width}px`, height: `${r0.height}px`,
-    margin: '0', zIndex: '300', pointerEvents: 'none', borderRadius: `${r0radius}px`, overflow: 'hidden',
-    transform: 'none', animation: 'none', transition: 'none', boxShadow: '0 18px 40px rgba(20, 30, 70, 0.28)',
+    margin: '0', zIndex: '300', pointerEvents: 'none', borderRadius: `${r0radius}px`, overflow: 'hidden', visibility: 'visible',
+    transform: r0.angle ? `rotate(${r0.angle}deg)` : 'none', animation: 'none', transition: 'none', boxShadow: '0 18px 40px rgba(20, 30, 70, 0.28)',
   } as Partial<CSSStyleDeclaration>)
   clone.classList.remove('tilt', 'tilting')
   document.body.appendChild(clone)
   if (opts.hideSource) from.style.visibility = 'hidden'
   let target: HTMLElement | null = null
+  let finished = false
+  let sp: Spring | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let settle: (() => void) | null = null
   const cleanup = () => {
+    if (finished) return
+    finished = true
+    sp?.stop()
+    clearTimeout(timer)
     clone.remove()
     if (opts.hideSource) from.style.visibility = ''
     if (target) target.style.visibility = ''
+    if (activeFlight == abort) activeFlight = null
+    settle?.()
   }
+  const abort = () => cleanup()
+  activeFlight = abort
   try {
     await navigate()
     await nextTick()
     await new Promise(r => requestAnimationFrame(r))
+    if (finished) return
     target = visibleTarget(targetSel)
   } catch (err) {
     cleanup()
     throw err
   }
-  if (!target) {
-    clone.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160 }).onfinish = cleanup
-    return
+  const fadeOut = () => {
+    const a = clone.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140 })
+    a.onfinish = cleanup
+    a.oncancel = cleanup
   }
-  const r1 = target.getBoundingClientRect()
+  if (!target) return fadeOut()
+  const r1 = layoutBox(target)
   const offY = typeof opts.targetOffsetY == 'function' ? opts.targetOffsetY(target) : (opts.targetOffsetY ?? 0)
   const top1 = r1.top - offY
+  // 目标不在视口里（例如回到一个已经往下滚过的缓存页面）：不往窗口外面飞，原地淡出
+  if (top1 + r1.height < 0 || top1 > window.innerHeight || r1.left + r1.width < 0 || r1.left > window.innerWidth) {
+    target = null
+    return fadeOut()
+  }
   const r1radius = opts.toRadius ?? (parseFloat(getComputedStyle(target).borderTopLeftRadius) || r0radius)
+  // 转角走最短的那一边回到目标的角度
+  const a1 = r0.angle + ((((r1.angle - r0.angle) % 360) + 540) % 360 - 180)
   target.style.visibility = 'hidden'
 
   // 背景页面：以卡片中心为原点，从小一圈、半透明连续放大到全尺寸
@@ -299,21 +368,26 @@ export const flyShared = async(from: HTMLElement | null, targetSel: string, navi
   }
 
   const done = new Promise<void>(resolve => {
-    const sp = new Spring(0, p => {
+    settle = resolve
+    sp = new Spring(0, p => {
       clone.style.left = `${lerp(r0.left, r1.left, p)}px`
       clone.style.top = `${lerp(r0.top, top1, p)}px`
       clone.style.width = `${Math.max(1, lerp(r0.width, r1.width, p))}px`
       clone.style.height = `${Math.max(1, lerp(r0.height, r1.height, p))}px`
       clone.style.borderRadius = `${Math.max(0, lerp(r0radius, r1radius, p))}px`
+      if (r0.angle || a1) clone.style.transform = `rotate(${lerp(r0.angle, a1, p).toFixed(2)}deg)`
     }, { stiffness: 210, damping: 23 })
     sp.to(1, undefined, resolve)
-    setTimeout(resolve, 1600)
+    timer = setTimeout(() => { sp?.stop(); resolve() }, 1600)
   })
   await done
+  settle = null
+  if (finished) return
   // 终点就位后淡出替身，盖住两张图分辨率不同的那一下
   if (target) target.style.visibility = ''
   const fade = clone.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120 })
   fade.onfinish = cleanup
+  fade.oncancel = cleanup
 }
 
 // ---------------- 底部抽屉：跟手拖动、往上拉有橡皮筋阻尼、松手按速度决定收起还是弹回 ----------------
@@ -321,7 +395,6 @@ export const flyShared = async(from: HTMLElement | null, targetSel: string, navi
 export const rubberBand = (over: number, dim: number, c = 0.55) => (1 - 1 / (over * c / dim + 1)) * dim
 
 export const attachSheetDrag = (el: HTMLElement, onClose: () => void, opts: { handle?: string } = {}) => {
-  if (reducedMotion()) return () => {}
   let startY = 0
   let dy = 0
   let dragging = false
@@ -329,6 +402,18 @@ export const attachSheetDrag = (el: HTMLElement, onClose: () => void, opts: { ha
   let fromHandle = false
   let samples: Array<{ y: number, t: number }> = []
   let height = 1
+  /** 已经交给 onClose 了：面板在离场，不再接手势 */
+  let closed = false
+  let closeTimer: ReturnType<typeof setTimeout> | undefined
+  // 同一个节点被复用时，上一次拖走留下的位移不能带过来
+  el.style.transform = ''
+  el.style.transformOrigin = ''
+  const closeOnce = () => {
+    clearTimeout(closeTimer)
+    if (closed) return
+    closed = true
+    onClose()
+  }
   const apply = (y: number) => {
     if (y >= 0) {
       el.style.transform = y ? `translateY(${y}px)` : ''
@@ -340,8 +425,22 @@ export const attachSheetDrag = (el: HTMLElement, onClose: () => void, opts: { ha
     }
   }
   const sp = new Spring(0, apply)
+  const restBack = (v = 0) => {
+    const clear = () => {
+      el.style.transform = ''
+      el.style.transformOrigin = ''
+    }
+    if (reducedMotion()) {
+      sp.set(0)
+      clear()
+    } else {
+      sp.to(0, { stiffness: 420, damping: 26, velocity: v }, clear)
+    }
+  }
   const onStart = (e: TouchEvent) => {
-    if (e.touches.length != 1) return
+    if (e.touches.length != 1 || closed) return
+    // 收起途中又被按住：取消到点自动关闭，由这次松手重新决定
+    clearTimeout(closeTimer)
     const t = e.touches[0]
     startY = t.clientY
     dy = 0
@@ -351,7 +450,10 @@ export const attachSheetDrag = (el: HTMLElement, onClose: () => void, opts: { ha
     fromHandle = !!opts.handle && !!(e.target as HTMLElement)?.closest?.(opts.handle)
     samples = [{ y: t.clientY, t: performance.now() }]
     sp.stop()
+    // 面板正停在半路（回弹 / 收起途中被按住）：从当前位置接着拖，不跳回去
+    base = Math.abs(sp.x) > 0.5 ? sp.x : 0
   }
+  let base = 0
   const onMove = (e: TouchEvent) => {
     const t = e.touches[0]
     if (!t) return
@@ -359,35 +461,38 @@ export const attachSheetDrag = (el: HTMLElement, onClose: () => void, opts: { ha
     if (!decided) {
       if (Math.abs(d) < 6) return
       decided = true
-      // 内容已经滚到顶、或者按住的是把手：接管成拖动面板；否则交给内容自己滚动
-      dragging = fromHandle || (el.scrollTop <= 0 && d > 0)
+      // 内容已经滚到顶、或者按住的是把手、或者面板本来就不在原位：接管成拖动面板；否则交给内容自己滚动
+      dragging = fromHandle || base != 0 || (el.scrollTop <= 0 && d > 0)
       if (dragging) startY = t.clientY - (d > 0 ? 6 : -6)
     }
     if (!dragging) return
     e.preventDefault()
-    dy = t.clientY - startY
+    dy = base + t.clientY - startY
     samples.push({ y: t.clientY, t: performance.now() })
     if (samples.length > 6) samples.shift()
-    sp.set(dy)
+    // 系统开了「减少动画」：照样能拖下去关掉，只是不做往上拉的橡皮筋
+    sp.set(reducedMotion() ? Math.max(0, dy) : dy)
   }
   const onEnd = () => {
-    if (!dragging) return
+    if (closed) return
+    if (!dragging) {
+      // 没拖（点了里面的按钮、或者在滚内容），但面板正停在半路（回弹 / 收起被按住打断了）：弹回原位
+      if (Math.abs(sp.x) > 0.5) restBack()
+      return
+    }
     dragging = false
     const a = samples[0]
     const b = samples[samples.length - 1]
-    const v = a && b && b.t > a.t ? (b.y - a.y) / (b.t - a.t) * 1000 : 0
+    // 最后一次移动距松手太久（拖到一半停住再松手）：不算甩出去的速度
+    const v = a && b && b.t > a.t && performance.now() - b.t < 100 ? (b.y - a.y) / (b.t - a.t) * 1000 : 0
     // 按松手时的速度预测会停在哪，再吸附到最近的锚点（展开 0 / 收起 height）
     const projected = dy + v * 0.2
     if (dy > 0 && (projected > height * 0.45 || v > 1100)) {
-      let closed = false
-      const closeOnce = () => { if (!closed) { closed = true; onClose() } }
+      if (reducedMotion()) return closeOnce()
       sp.to(height + 40, { stiffness: 320, damping: 34, velocity: Math.max(v, 600) }, closeOnce)
-      setTimeout(closeOnce, 450)
+      closeTimer = setTimeout(closeOnce, 450)
     } else {
-      sp.to(0, { stiffness: 420, damping: 26, velocity: v }, () => {
-        el.style.transform = ''
-        el.style.transformOrigin = ''
-      })
+      restBack(v)
     }
   }
   el.addEventListener('touchstart', onStart, { passive: true })
@@ -396,6 +501,7 @@ export const attachSheetDrag = (el: HTMLElement, onClose: () => void, opts: { ha
   el.addEventListener('touchcancel', onEnd, { passive: true })
   return () => {
     sp.stop()
+    clearTimeout(closeTimer)
     el.removeEventListener('touchstart', onStart)
     el.removeEventListener('touchmove', onMove)
     el.removeEventListener('touchend', onEnd)
@@ -410,11 +516,26 @@ export const rectOf = (el: HTMLElement): MorphRect => {
   return { x: r.left, y: r.top, w: r.width, h: r.height, r: parseFloat(getComputedStyle(el).borderTopLeftRadius) || r.height / 2 }
 }
 
+const morphs = new WeakMap<HTMLElement, () => void>()
+/** 停掉 el 上正在进行的形变（弹簧不再写它的位置尺寸），等着它的 Promise 立刻完成 */
+export const cancelMorph = (el: HTMLElement | null | undefined) => {
+  if (el) morphs.get(el)?.()
+}
+
 /**
  * 把面板 el 从 from 形变到 to（位置、尺寸、圆角一起走同一条高阻尼弹簧），
- * content 在形变过半时淡入；返回的 Promise 在停稳时完成
+ * content 在形变过半时淡入；返回的 Promise 在停稳或被取消（cancelMorph / 同一面板开始新的形变）时完成
  */
 export const morph = (el: HTMLElement, content: HTMLElement | null, from: MorphRect, to: MorphRect, opening: boolean) => new Promise<void>(resolve => {
+  cancelMorph(el)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const finish = () => {
+    sp.stop()
+    clearTimeout(timer)
+    if (morphs.get(el) == finish) morphs.delete(el)
+    resolve()
+  }
+  morphs.set(el, finish)
   el.style.minWidth = '0'
   el.style.overflow = 'hidden'
   const apply = (p: number) => {
@@ -428,6 +549,6 @@ export const morph = (el: HTMLElement, content: HTMLElement | null, from: MorphR
   apply(0)
   // 高阻尼（接近临界阻尼）：顺滑地长出来，几乎不回弹
   const sp = new Spring(0, apply, { stiffness: opening ? 200 : 300, damping: opening ? 26 : 33 })
-  sp.to(1, undefined, resolve)
-  setTimeout(resolve, 900)
+  sp.to(1, undefined, finish)
+  timer = setTimeout(() => { apply(1); finish() }, 900)
 })

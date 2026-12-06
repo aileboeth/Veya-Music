@@ -13,13 +13,26 @@ const songs = ref<Song[]>([])
 const loaded = ref(false)
 const trend = ref<{ days: Array<{ date: string, plays: number }>, estimatedBefore?: string } | null>(null)
 const queueSource = { type: 'recent', name: '最近播放', route: { name: 'recent', params: {} } }
+let loadSeq = 0
 const load = async() => {
-  void api<typeof trend.value>('stats.trend', 60).then(r => { trend.value = r }).catch(() => {})
-  songs.value = await api<Song[]>('stats.recent').catch(() => [])
+  const seq = ++loadSeq
+  // 图表和列表一起拿到再放上去：图表晚到会把列表往下顶，列表的虚拟滚动位置就对不上了
+  const [t, s] = await Promise.all([
+    api<typeof trend.value>('stats.trend', 60).catch(() => null),
+    api<Song[]>('stats.recent').catch(() => [] as Song[]),
+  ])
+  if (seq != loadSeq) return
+  if (t) trend.value = t
+  songs.value = s
   loaded.value = true
 }
+// KeepAlive 下第一次挂载时 onMounted 和 onActivated 都会触发，只加载一次
+let firstActivation = true
 onMounted(load)
-onActivated(load)
+onActivated(() => {
+  if (firstActivation) firstActivation = false
+  else void load()
+})
 </script>
 
 <template>

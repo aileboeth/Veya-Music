@@ -36,7 +36,9 @@ const open = () => void flyShared(
 .list-card { display: flex; flex-direction: column; text-align: left; min-width: 0; }
 .pic { position: relative; aspect-ratio: 1; border-radius: 14px; overflow: hidden; box-shadow: var(--shadow-sm); transition: transform .2s, box-shadow .2s; }
 .pic .c { width: 100% !important; height: 100% !important; }
-.list-card:hover .pic { transform: translateY(-4px); box-shadow: var(--shadow); }
+.list-card:hover .pic { box-shadow: var(--shadow); }
+/* 有 3D 倾斜时上浮由倾斜自己做（只在封面上）；两边都上浮的话，指针从封面移到标题时封面会先落下再被拉起 */
+.list-card:hover .pic:not(.tilt) { transform: translateY(-4px); }
 .fav { position: absolute; left: 8px; bottom: 8px; display: flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 10px; background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 11px; }
 .fav :deep(svg) { color: #ff6f9c; }
 .count, .src { position: absolute; top: 8px; display: flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 10px; background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 11px; }

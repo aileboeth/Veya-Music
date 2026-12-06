@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 听歌趋势：每天听了多少首的折线图。横向拖动 / 滚轮浏览，松手按速度惯性滑动并磁吸到最近的一天，
 // 顶部的数字用滚动计数器跟着当前选中的那天实时变化
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { rubberBand, Spring } from '../motion'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { reducedMotion, rubberBand, Spring } from '../motion'
 import Odometer from './Odometer.vue'
 
 const props = defineProps<{ days: Array<{ date: string, plays: number }>, estimatedBefore?: string }>()
@@ -17,6 +17,8 @@ const box = ref<HTMLElement | null>(null)
 const width = ref(640)
 const n = computed(() => props.days.length)
 const sel = ref(Math.max(0, n.value - 1))
+/** 要停到的那一天：键盘 / 滚轮连按时从它往前推（sel 在弹簧途中会跟着经过的日子变，不能拿来算下一步） */
+let targetIdx = sel.value
 const offset = ref(0)
 /** 游标放在偏右 70% 处：左边能多看到些过去的日子 */
 const CURSOR = 0.7
@@ -85,19 +87,22 @@ let dragging = false
 let moved = false
 let startX = 0
 let startOff = 0
+/** 只跟第一根手指：第二根手指的事件不再改起点，不会跳 */
+let pointerId = -1
 let samples: Array<{ x: number, t: number }> = []
 const onDown = (e: PointerEvent) => {
-  if (e.button != 0 || !box.value) return
-  box.value.setPointerCapture(e.pointerId)
+  if (e.button != 0 || !box.value || dragging) return
+  try { box.value.setPointerCapture(e.pointerId) } catch {}
   sp.stop()
   dragging = true
   moved = false
+  pointerId = e.pointerId
   startX = e.clientX
   startOff = offset.value
   samples = [{ x: e.clientX, t: performance.now() }]
 }
 const onMove = (e: PointerEvent) => {
-  if (!dragging) return
+  if (!dragging || e.pointerId != pointerId) return
   const dx = e.clientX - startX
   if (Math.abs(dx) > 3) moved = true
   let raw = startOff + dx
@@ -115,24 +120,47 @@ const onMove = (e: PointerEvent) => {
   samples.push({ x: e.clientX, t: performance.now() })
   if (samples.length > 6) samples.shift()
 }
-const snapTo = (i: number, velocity = 0) => {
-  sel.value = i
+const clampIdx = (i: number) => Math.max(0, Math.min(n.value - 1, i))
+/**
+ * 滑到第 i 天。不在这里直接改 sel：弹簧第一帧还没走远，回调会按当前位置把 sel 改回去（远处点一下会先闪一下目标再跳回起点）；
+ * sel 由弹簧回调按经过的日子更新，停稳时正好落在 i
+ */
+const snapTo = (i: number, velocity?: number) => {
+  targetIdx = i
+  if (reducedMotion()) {
+    sp.set(offsetFor(i))
+    sel.value = i
+    return
+  }
   sp.x = offset.value
-  sp.v = velocity
-  sp.to(offsetFor(i), { stiffness: 260, damping: 26 })
+  // 弹簧还在走（连按方向键 / 连续滚轮）就带着当前速度接着走，不清零
+  if (velocity !== undefined) sp.v = velocity
+  else if (!sp.moving) sp.v = 0
+  sp.to(offsetFor(i), { stiffness: 260, damping: 26 }, () => { sel.value = targetIdx })
+}
+const endDrag = () => {
+  dragging = false
+  pointerId = -1
 }
 const onUp = (e: PointerEvent) => {
-  if (!dragging) return
-  dragging = false
+  if (!dragging || e.pointerId != pointerId) return
+  endDrag()
   if (!moved && box.value) {
     // 点一下：跳到点中的那一天
     const r = box.value.getBoundingClientRect()
-    return snapTo(Math.max(0, Math.min(n.value - 1, Math.round((e.clientX - r.left - offset.value) / STEP))))
+    return snapTo(clampIdx(Math.round((e.clientX - r.left - offset.value) / STEP)))
   }
   const a = samples[0]
   const b = samples[samples.length - 1]
-  const v = a && b && b.t > a.t ? (b.x - a.x) / (b.t - a.t) * 1000 : 0
+  // 拖到一半停住、隔了一会儿才松手：不按之前的速度甩出去
+  const v = a && b && b.t > a.t && performance.now() - b.t < 100 ? (b.x - a.x) / (b.t - a.t) * 1000 : 0
   snapTo(idxAt(offset.value + v * 0.22), v)
+}
+/** 浏览器接管了手势（手机上竖着划去滚页面）：只停下拖动，回到当前那一天，不当成「点了一下」 */
+const onCancel = (e: PointerEvent) => {
+  if (!dragging || e.pointerId != pointerId) return
+  endDrag()
+  snapTo(moved ? idxAt(offset.value) : targetIdx, 0)
 }
 let wheelAcc = 0
 const onWheel = (e: WheelEvent) => {
@@ -143,13 +171,20 @@ const onWheel = (e: WheelEvent) => {
   if (Math.abs(wheelAcc) < 40) return
   const step = wheelAcc > 0 ? 1 : -1
   wheelAcc = 0
-  snapTo(Math.max(0, Math.min(n.value - 1, sel.value + step)))
+  snapTo(clampIdx(targetIdx + step))
 }
 const onKey = (e: KeyboardEvent) => {
+  // 带 Ctrl / Alt / Meta 的是全局快捷键（切歌、后退），不归图表
+  if (e.ctrlKey || e.altKey || e.metaKey) return
   if (e.key == 'ArrowLeft' || e.key == 'ArrowRight') {
     e.preventDefault()
-    snapTo(Math.max(0, Math.min(n.value - 1, sel.value + (e.key == 'ArrowLeft' ? -1 : 1))))
+    snapTo(clampIdx(targetIdx + (e.key == 'ArrowLeft' ? -1 : 1)))
   }
+}
+const jumpTo = (i: number) => {
+  targetIdx = i
+  sel.value = i
+  sp.set(offsetFor(i))
 }
 
 let ro: ResizeObserver | null = null
@@ -157,22 +192,31 @@ onMounted(() => {
   if (box.value) {
     width.value = box.value.clientWidth || width.value
     ro = new ResizeObserver(() => {
-      if (!box.value) return
+      // 窗口最小化 / 页面被藏起来时宽度是 0，不要按 0 重新排；拖动中也不打断
+      if (!box.value || !box.value.clientWidth || dragging) return
       width.value = box.value.clientWidth
-      sp.set(offsetFor(sel.value))
+      jumpTo(targetIdx)
     })
     ro.observe(box.value)
   }
-  sp.set(offsetFor(sel.value))
+  jumpTo(targetIdx)
+})
+// 页面被 KeepAlive 收起时直接停到目标那天，切回来不会接着播半截动画
+onDeactivated(() => {
+  endDrag()
+  jumpTo(targetIdx)
+})
+onActivated(() => {
+  if (box.value?.clientWidth && box.value.clientWidth != width.value) {
+    width.value = box.value.clientWidth
+    jumpTo(targetIdx)
+  }
 })
 onBeforeUnmount(() => {
   ro?.disconnect()
   sp.stop()
 })
-watch(() => props.days.map(d => d.date + d.plays).join(), () => {
-  sel.value = Math.max(0, n.value - 1)
-  sp.set(offsetFor(sel.value))
-})
+watch(() => props.days.map(d => d.date + d.plays).join(), () => jumpTo(Math.max(0, n.value - 1)))
 </script>
 
 <template>
@@ -190,16 +234,17 @@ watch(() => props.days.map(d => d.date + d.plays).join(), () => {
     </div>
     <div
       ref="box" class="chart" tabindex="0" title="左右拖动查看每天听了多少首"
-      @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp" @pointercancel="onUp" @wheel="onWheel" @keydown="onKey"
+      @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp" @pointercancel="onCancel" @wheel="onWheel" @keydown="onKey"
     >
       <div class="cursor" :style="{ left: cursorX + 'px' }" />
       <svg class="plot" :width="Math.max(1, (n - 1) * STEP)" :height="H" :style="{ transform: `translateX(${offset}px)` }">
         <defs>
-          <linearGradient :id="gid" x1="0" y1="0" x2="0" y2="1">
+          <!-- 渐变按画布坐标算（userSpaceOnUse）：默认按图形外框算，几天播放数一样时线是水平的、外框高度为 0，整段线就画不出来 -->
+          <linearGradient :id="gid" gradientUnits="userSpaceOnUse" x1="0" :y1="PAD_T" x2="0" :y2="base">
             <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.32" />
             <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
           </linearGradient>
-          <linearGradient :id="gid + '-l'" x1="0" y1="0" x2="1" y2="0">
+          <linearGradient :id="gid + '-l'" gradientUnits="userSpaceOnUse" x1="0" y1="0" :x2="Math.max(1, (n - 1) * STEP)" y2="0">
             <stop offset="0%" stop-color="#12dcd8" />
             <stop offset="55%" stop-color="#2a62ff" />
             <stop offset="100%" stop-color="#8a46fb" />
@@ -228,7 +273,8 @@ watch(() => props.days.map(d => d.date + d.plays).join(), () => {
 .chart { position: relative; height: 150px; margin: 6px -18px 0; overflow: hidden; cursor: grab; touch-action: pan-y; outline: none;
   mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent); }
 .chart:active { cursor: grabbing; }
-.cursor { position: absolute; top: 10px; bottom: 26px; width: 0; border-left: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent); pointer-events: none; }
+/* 不用 color-mix()：安卓 WebView 109 不认识它，整条边框会被丢掉、游标线消失 */
+.cursor { position: absolute; top: 10px; bottom: 26px; width: 0; border-left: 1.5px dashed var(--accent); opacity: .55; pointer-events: none; }
 .plot { position: absolute; left: 0; top: 0; overflow: visible; will-change: transform; }
 .axis { stroke: var(--border); stroke-width: 1; }
 .line { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
@@ -241,4 +287,7 @@ watch(() => props.days.map(d => d.date + d.plays).join(), () => {
 :root.mobile .trend { border-radius: 16px; padding: 14px 14px 8px; }
 :root.mobile .chart { margin: 6px -14px 0; }
 :root.mobile .head { flex-direction: column; align-items: flex-start; gap: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .pt { transition: none; }
+}
 </style>

@@ -303,7 +303,7 @@ header .icon-btn { width: 44px; height: 44px; color: var(--text); }
 .reason { font-size: 11.5px; color: rgba(255, 255, 255, 0.72); max-width: 100%; margin-top: 3px; padding: 1px 8px; border-radius: 9px; background: rgba(255, 255, 255, 0.12); }
 .info-acts { display: flex; align-items: center; gap: 2px; flex: none; }
 .dislike { width: 44px; height: 44px; color: rgba(255, 255, 255, 0.84); }
-.dislike:active { color: #ff7a88; transform: scale(0.92); }
+.dislike:active { color: #ff7a88; }
 .love { width: 46px; height: 46px; color: var(--text); }
 .love.on { color: #ff5d7a; }
 .progress { padding: 14px 26px 0; flex: none; }

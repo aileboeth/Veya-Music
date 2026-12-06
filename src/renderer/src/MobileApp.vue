@@ -130,7 +130,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="m-app">
+  <div class="m-app" :class="{ 'np-open': player.showNowPlaying && !!player.song }">
     <header class="m-top">
       <template v-if="route.name == 'search'">
         <button class="icon-btn" @click="onBack"><Icon name="back" :size="22" /></button>

@@ -38,22 +38,22 @@ const libs = isAndroid
       <button class="row press-soft" @click="open('https://github.com/aileboeth')">
         <span class="k">作者</span><span class="v">aile（GitHub @aileboeth）</span><Icon name="forward" :size="16" />
       </button>
-      <button class="row press-soft"@click="open(REPO)">
+      <button class="row press-soft" @click="open(REPO)">
         <span class="k">开源地址</span><span class="v">github.com/aileboeth/Veya-Music</span><Icon name="forward" :size="16" />
       </button>
-      <button class="row press-soft"@click="open(`${REPO}/blob/main/LICENSE`)">
+      <button class="row press-soft" @click="open(`${REPO}/blob/main/LICENSE`)">
         <span class="k">开源协议</span><span class="v">Apache License 2.0，免费使用，可以自由修改和分发</span><Icon name="forward" :size="16" />
       </button>
-      <button class="row press-soft"@click="open(`${REPO}/issues`)">
+      <button class="row press-soft" @click="open(`${REPO}/issues`)">
         <span class="k">问题反馈</span><span class="v">在 GitHub Issues 提交问题或建议</span><Icon name="forward" :size="16" />
       </button>
     </div>
 
     <div class="group">
-      <button class="row press-soft"@click="showDisclaimer">
+      <button class="row press-soft" @click="showDisclaimer">
         <span class="k">免责声明</span><span class="v">仅供学习交流，音乐接口和音源均来自网络</span><Icon name="forward" :size="16" />
       </button>
-      <button class="row press-soft"@click="showChangelog">
+      <button class="row press-soft" @click="showChangelog">
         <span class="k">更新日志</span><span class="v">每个版本改了什么</span><Icon name="forward" :size="16" />
       </button>
     </div>
