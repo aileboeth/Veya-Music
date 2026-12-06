@@ -744,9 +744,12 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
     }
   }
   if (!pf) {
-    // 预加载刚被失效时原生已切走：把原生重新同步回当前歌曲，避免 UI 与音频脱节
-    if (player.song) void loadSong(player.song, true, 0)
-    else stop()
+    // 预加载刚被失效时原生已切走（切到的那首对不上当前队列）：上一首已经放完，按队列正常前进到下一首，
+    // 由 loadSong 把原生层换成正确的歌；不能重新加载 player.song，那是刚放完的那首，会从头重放
+    if (player.song) {
+      settleStats(false, true)
+      void next(true)
+    } else stop()
     return
   }
   lastPrefetched = prefetchedQueue[0] ?? null

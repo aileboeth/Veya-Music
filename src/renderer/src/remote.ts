@@ -35,7 +35,7 @@ const nameOf = (id: string) => sync.devices.find(d => d.id == id)?.name || '另�
 const isDeviceOnline = (id: string) => sync.devices.some(d => d.id == id && d.online)
 /** 发给对方的歌曲信息（去掉临时字段） */
 const slim = (s: Song): Song => {
-  const { _reason, _playedAt, _rec, _revisit, _bucketId, _comfort, ...rest } = s as any
+  const { _reason, _playedAt, _rec, _revisit, _bucketId, _bucketIds, _comfort, _channel, _seedKey, _playlistId, _pop, ...rest } = s as any
   return rest
 }
 
