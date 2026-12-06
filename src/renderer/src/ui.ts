@@ -114,12 +114,14 @@ export const toast = (
 
 // ---------- 右键菜单 ----------
 export interface MenuItem { label?: string, icon?: string, danger?: boolean, disabled?: boolean, divider?: boolean, children?: MenuItem[], action?: () => void }
-export const menu = reactive({ show: false, x: 0, y: 0, items: [] as MenuItem[] })
-export const openMenu = (e: MouseEvent | { x: number, y: number }, items: MenuItem[]) => {
+export const menu = reactive({ show: false, x: 0, y: 0, items: [] as MenuItem[], anchor: null as HTMLElement | null })
+/** anchor：从哪个胶囊按钮「长」出来（电脑版会从按钮的形状流体形变成面板） */
+export const openMenu = (e: MouseEvent | { x: number, y: number }, items: MenuItem[], opts: { anchor?: HTMLElement | null } = {}) => {
   if ('preventDefault' in e) e.preventDefault()
   menu.items = items.filter(Boolean)
   menu.x = 'clientX' in e ? e.clientX : e.x
   menu.y = 'clientY' in e ? e.clientY : e.y
+  menu.anchor = opts.anchor ?? null
   menu.show = true
 }
 export const closeMenu = () => { menu.show = false }

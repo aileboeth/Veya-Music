@@ -100,7 +100,10 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
     </button>
 
     <div class="heroes">
-      <div class="hero daily" @click="go('daily')">
+      <!-- 正在播放的那张大卡：底下一团呼吸的弥散背光 + 卡片一圈旋转的渐变描边 -->
+      <div class="hero-wrap daily-wrap" :class="{ live: dailyPlaying }">
+      <div class="live-glow" />
+      <div v-tilt="{ max: 6, lift: 3 }" class="hero daily live-ring" :class="{ live: dailyPlaying }" @click="go('daily')">
         <div class="date"><b>{{ today.getDate() }}</b><span>{{ today.getMonth() + 1 }} 月</span></div>
         <div class="txt">
           <h2>每日推荐</h2>
@@ -113,7 +116,10 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
         </div>
         <button class="hero-play" :title="dailyPlaying ? '暂停' : '播放每日推荐'" @click.stop="toggleDaily"><Icon :name="dailyPlaying ? 'pause' : 'play'" :size="24" /></button>
       </div>
-      <div class="hero radio" :class="'m-' + activeMode" @click="toggleRadio">
+      </div>
+      <div class="hero-wrap radio-wrap" :class="['m-' + activeMode, { live: radioPlaying }]">
+      <div class="live-glow" />
+      <div v-tilt="{ max: 6, lift: 3 }" class="hero radio live-ring" :class="['m-' + activeMode, { live: radioPlaying }]" @click="toggleRadio">
         <div class="radio-top">
           <div class="waves"><i v-for="n in 5" :key="n" :class="{ on: radioPlaying }" /></div>
           <div class="txt">
@@ -140,11 +146,12 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
           </button>
         </div>
       </div>
+      </div>
     </div>
 
     <template v-if="daily?.songs.length">
       <div class="section-title">猜你喜欢 <small>{{ daily.cold ? '近期热门' : '为你挑选' }}</small><span class="spacer" /><a @click="go('daily')">查看全部</a></div>
-      <div class="guess">
+      <div class="guess stagger-in">
         <div
           v-for="(s, i) in daily.songs.slice(0, 9)" :key="s.id" class="g-item" :class="{ on: player.song?.id == s.id }"
           @click="playDaily(i)" @contextmenu="openSongMenu($event, s, { recommend: !s._comfort && !s._revisit, play: () => playDaily(i) })"
@@ -162,12 +169,12 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
 
     <template v-if="info?.forYouLists?.length">
       <div class="section-title">为你推荐的歌单 <small>根据你常听的歌手</small></div>
-      <div class="card-grid"><ListCard v-for="l in info.forYouLists" :key="l.source + l.id" :list="l" /></div>
+      <div class="card-grid stagger-in"><ListCard v-for="l in info.forYouLists" :key="l.source + l.id" :list="l" /></div>
     </template>
 
     <template v-if="boards.length">
       <div class="section-title">排行榜<span class="spacer" /><a @click="go('boards')">全部榜单</a></div>
-      <div class="boards">
+      <div class="boards stagger-in">
         <div v-for="b in boards" :key="b.id" class="board">
           <button class="b-name" @click="go('boards', { source: b.id.split('__')[0], id: b.id })">{{ b.name }} <Icon name="forward" :size="14" /></button>
           <button v-for="(s, i) in b.songs" :key="s.id" class="b-song" :title="`${s.name} - ${s.singer}`" @click="playBoard(b, i)">
@@ -180,7 +187,7 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
 
     <template v-if="info?.hotLists?.length">
       <div class="section-title">热门歌单<span class="spacer" /><a @click="go('songlists')">歌单广场</a></div>
-      <div class="card-grid"><ListCard v-for="l in info.hotLists" :key="l.source + l.id" :list="l" /></div>
+      <div class="card-grid stagger-in"><ListCard v-for="l in info.hotLists" :key="l.source + l.id" :list="l" /></div>
     </template>
     <div v-else-if="!info" class="empty"><span class="spinner" /></div>
   </Page>
@@ -190,6 +197,19 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
 .notice { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 16px; margin-bottom: 16px; border-radius: 12px; background: rgba(255, 170, 40, 0.14); color: #b06a00; text-align: left; }
 :root[data-theme='dark'] .notice { color: #ffc266; }
 .heroes { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 18px; }
+.hero-wrap { position: relative; display: flex; min-width: 0; }
+.hero-wrap > .hero { flex: 1; z-index: 1; }
+/* 呼吸弥散背光：只在这张卡正在播放时出现；一团预先模糊好的光，只动透明度和缩放 */
+.live-glow { position: absolute; left: 7%; right: 7%; bottom: -16px; height: 70%; border-radius: 40px; pointer-events: none; filter: blur(26px); opacity: 0; transform: scale(0.86); transition: opacity .6s; z-index: 0; }
+.daily-wrap .live-glow { background: linear-gradient(120deg, #12cfd6, #2a8bff 50%, #6a4dfc); }
+.radio-wrap .live-glow { background: linear-gradient(125deg, #7a4dfb, #b04df0 55%, #ff6fa8); }
+.radio-wrap.m-comfort .live-glow { background: linear-gradient(125deg, #df5487, #9b4df0 58%, #5e63f6); }
+.radio-wrap.m-explore .live-glow { background: linear-gradient(125deg, #0ea5b7, #3b63f6 55%, #7c3aed); }
+.hero-wrap.live .live-glow { animation: glow-breathe 3.2s ease-in-out infinite; }
+@keyframes glow-breathe { 0%, 100% { opacity: .38; transform: scale(0.86); } 50% { opacity: .85; transform: scale(1); } }
+:root[data-theme='dark'] .hero-wrap.live .live-glow { animation-name: glow-breathe-dark; }
+@keyframes glow-breathe-dark { 0%, 100% { opacity: .25; transform: scale(0.86); } 50% { opacity: .6; transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .hero-wrap.live .live-glow { animation: none; opacity: .5; } }
 .hero { position: relative; min-height: 156px; border-radius: 20px; padding: 20px 22px; display: flex; align-items: center; gap: 18px; overflow: hidden; cursor: pointer; color: #fff; transition: transform .2s, box-shadow .2s, background .3s; box-shadow: var(--shadow-sm); min-width: 0; }
 .hero:hover { transform: translateY(-3px); box-shadow: var(--shadow); }
 .hero.daily { background: linear-gradient(120deg, #12cfd6 0%, #2a8bff 45%, #6a4dfc 100%); }
@@ -210,7 +230,6 @@ const playBoard = (b: { id: string, name: string }, index: number) => {
 .mode-pill.on { background: rgba(255, 255, 255, 0.96); color: #5b3df5; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18); }
 .hero.radio.m-comfort .mode-pill.on { color: #c73b73; }
 .hero.radio.m-explore .mode-pill.on { color: #196be6; }
-.mode-pill:active { transform: scale(0.97); }
 .txt { min-width: 0; flex: 1; }
 .date { width: 70px; height: 76px; border-radius: 16px; background: rgba(255, 255, 255, 0.2); display: flex; flex-direction: column; align-items: center; justify-content: center; backdrop-filter: blur(6px); flex: none; }
 .date b { font-size: 30px; line-height: 1; }

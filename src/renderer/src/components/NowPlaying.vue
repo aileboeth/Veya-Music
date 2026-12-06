@@ -7,6 +7,7 @@ import { dislikeCurrent, getTime, isDislikeable, player, seek, startRadio, switc
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { download } from '../songMenu'
 import { go, pickListFor } from '../ui'
+import { flyShared } from '../motion'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
 import KaraokeLine from './KaraokeLine.vue'
@@ -38,6 +39,13 @@ onBeforeUnmount(() => {
   offVisible()
   clearTimeout(browseTimer)
 })
+
+// 收起播放页：大封面飞回底栏的小封面（打开时的去程在 PlayerBar 里）。flush: 'pre' 时页面还没卸载，能量到大封面
+watch(() => player.showNowPlaying, (open, was) => {
+  if (open || !was || !player.song) return
+  const big = document.querySelector<HTMLElement>('.now .big-cover')
+  void flyShared(big, '.player-bar .cover-btn .cover', () => {}, { hideSource: true })
+}, { flush: 'pre' })
 const onWheel = () => {
   userScrollAt = Date.now()
   browsing.value = true

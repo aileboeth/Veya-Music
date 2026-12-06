@@ -5,6 +5,7 @@ import { isLoved, toggleLove } from '../lists'
 import { dislikeCurrent, isDislikeable, modeNames, next, player, playModes, prev, seek, setMode, setQuality, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { go, openMenu, openSheet } from '../ui'
+import { flyShared } from '../motion'
 import { sleepLeft, sleepState } from '../sleep'
 import { sync } from '../sync'
 import RemoteBanner from './RemoteBanner.vue'
@@ -32,7 +33,7 @@ const openQualityMenu = (e: MouseEvent) => {
     label: `${q.name}  ${q.desc}`,
     icon: settings.quality == q.id ? 'check' : undefined,
     action: () => setQuality(q.id),
-  })))
+  })), { anchor: e.currentTarget as HTMLElement })
 }
 
 const MODE_SHORT: Record<string, string> = { order: '顺序', loop: '循环', shuffle: '随机', single: '单曲' }
@@ -52,7 +53,7 @@ const openRadioModeMenu = (e: MouseEvent) => {
     label: `${m.short} · ${MODE_MENU_DESC[m.id]}`,
     icon: activeRadioMode.value == m.id ? 'check' : (m.id == 'comfort' ? 'heart' : m.id == 'explore' ? 'discover' : 'sparkle'),
     action: () => { if (activeRadioMode.value != m.id) void switchRadioMode(m.id) },
-  })))
+  })), { anchor: e.currentTarget as HTMLElement })
 }
 
 /** 播放模式：点开菜单直接选，不用一下一下轮着切 */
@@ -64,7 +65,14 @@ const openModeMenu = (e: MouseEvent) => {
     label: modeNames[m] + (m == 'order' ? autoSuffix : ''),
     icon: settings.playMode == m ? 'check' : m,
     action: () => setMode(m),
-  })))
+  })), { anchor: e.currentTarget as HTMLElement })
+}
+
+/** 打开播放页：小封面飞到播放页大封面的位置（共享元素转场）；收起时的回程在 NowPlaying 里 */
+const coverBtn = ref<HTMLElement | null>(null)
+const toggleNowPlaying = () => {
+  if (player.showNowPlaying) return void (player.showNowPlaying = false)
+  void flyShared(coverBtn.value?.querySelector<HTMLElement>('.cover') ?? null, '.now .big-cover', () => { player.showNowPlaying = true }, { targetOffsetY: 40, hideSource: true })
 }
 
 /** 回到这首歌所在的列表并定位到它 */
@@ -80,7 +88,7 @@ const locate = () => {
   <div class="player-bar">
     <div class="left">
       <template v-if="player.song">
-        <button class="cover-btn" title="打开播放页" @click="player.showNowPlaying = !player.showNowPlaying">
+        <button ref="coverBtn" class="cover-btn" title="打开播放页" @click="toggleNowPlaying">
           <Cover :src="player.cover" :text="player.song.name" :size="52" :radius="10" :px="300" />
           <span class="expand"><Icon :name="player.showNowPlaying ? 'down' : 'up'" :size="20" /></span>
         </button>
@@ -193,7 +201,6 @@ const locate = () => {
   box-shadow: 0 6px 18px rgba(42, 98, 255, 0.35); transition: transform .12s, filter .15s;
 }
 .play:hover { transform: scale(1.06); filter: brightness(1.08); }
-.play:active { transform: scale(0.96); }
 .spinner.light { border-color: rgba(255, 255, 255, 0.35); border-top-color: #fff; width: 18px; height: 18px; }
 .ci { font-size: 14px; font-weight: 700; line-height: 1; }
 .progress { display: flex; align-items: center; gap: 10px; }

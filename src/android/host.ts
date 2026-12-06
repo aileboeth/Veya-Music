@@ -109,6 +109,7 @@ const api: Record<string, (...args: any[]) => any> = {
   'stats.record': rec.record,
   'stats.recent': rec.recentSongs,
   'stats.counts': rec.songCounts,
+  'stats.trend': rec.playTrend,
   'stats.clear': rec.clearStats,
   'rec.stream': rec.stream,
   'rec.daily': rec.daily,

@@ -89,7 +89,6 @@ img { -webkit-user-drag: none; }
   transition: background .15s, transform .1s, box-shadow .15s; white-space: nowrap;
 }
 .btn:hover { background: var(--panel-strong); box-shadow: var(--shadow-sm); }
-.btn:active { transform: scale(0.97); }
 .btn.primary { background: var(--grad); border: 0; color: #fff; font-weight: 600; box-shadow: 0 6px 18px rgba(42, 98, 255, 0.28); }
 .btn.primary:hover { filter: brightness(1.07); }
 .btn.small { height: 28px; padding: 0 12px; font-size: 13px; }

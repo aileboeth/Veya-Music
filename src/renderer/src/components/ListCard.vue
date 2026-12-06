@@ -1,18 +1,27 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { sourceName } from '../api'
 import { formatCount } from '../listFilter'
+import { flyShared } from '../motion'
 import { go } from '../ui'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ list: any }>()
-const open = () => go('listdetail', { source: props.list.source, id: String(props.list.id), _name: props.list.name, _img: props.list.img ?? '' })
+const coverEl = ref<InstanceType<typeof Cover> | null>(null)
+// 共享元素转场：封面从卡片飞到详情页的大封面位置，详情页从卡片处连续放大出来
+const open = () => void flyShared(
+  (coverEl.value?.$el as HTMLElement | undefined) ?? null,
+  '[data-shared="list-cover"]',
+  () => go('listdetail', { source: props.list.source, id: String(props.list.id), _name: props.list.name, _img: props.list.img ?? '' }),
+  { fromRadius: 14, page: t => t.closest('.page') },
+)
 </script>
 
 <template>
   <button class="list-card" :title="list.name" @click="open">
-    <div class="pic">
-      <Cover :src="list.img" :text="list.name" :size="150" :radius="14" :px="300" class="c" />
+    <div v-tilt class="pic">
+      <Cover ref="coverEl" :src="list.img" :text="list.name" :size="150" :radius="14" :px="300" class="c" />
       <span v-if="list.play_count" class="count"><Icon name="play" :size="10" />{{ list.play_count }}</span>
       <span v-if="list.collect_num > 0" class="fav" title="收藏数"><Icon name="heart-fill" :size="10" />{{ formatCount(list.collect_num) }}</span>
       <span class="src">{{ sourceName(list.source) }}</span>
@@ -24,7 +33,7 @@ const open = () => go('listdetail', { source: props.list.source, id: String(prop
 </template>
 
 <style scoped>
-.list-card { display: flex; flex-direction: column; text-align: left; min-width: 0; animation: fade-in .3s ease both; }
+.list-card { display: flex; flex-direction: column; text-align: left; min-width: 0; }
 .pic { position: relative; aspect-ratio: 1; border-radius: 14px; overflow: hidden; box-shadow: var(--shadow-sm); transition: transform .2s, box-shadow .2s; }
 .pic .c { width: 100% !important; height: 100% !important; }
 .list-card:hover .pic { transform: translateY(-4px); box-shadow: var(--shadow); }

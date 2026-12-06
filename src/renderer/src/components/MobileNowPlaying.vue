@@ -308,7 +308,6 @@ header .icon-btn { width: 44px; height: 44px; color: var(--text); }
 .controls .side { flex-direction: column; gap: 1px; color: var(--text2); }
 .controls .side small { font-size: 10px; }
 .play { width: 74px; height: 74px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #1b2340; background: #fff; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3); transition: transform .12s; }
-.play:active { transform: scale(0.94); }
 .spinner.light { width: 26px; height: 26px; border-color: rgba(30, 40, 80, 0.25); border-top-color: #1b2340; }
 .tools { display: flex; justify-content: space-around; padding: 14px 18px 0; flex: none; }
 .tools button { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 64px; color: var(--text2); }

@@ -380,6 +380,7 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
     stats.recent = stats.recent.filter(r => r.id !== song.id)
     stats.recent.unshift({ id: song.id, t: now })
     if (stats.recent.length > 300) stats.recent.length = 300
+    bumpPlayDay(now)
   } else if (type === 'done') {
     st.last = now
     st.done++
@@ -403,6 +404,47 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
   save('stats', stats)
 }
 
+// ---------- 听歌趋势：每天听了多少首（本机记录，不参与同步） ----------
+interface PlayDays { days: Record<string, number>, since: string }
+const dayKey = (t: number) => {
+  const d = new Date(t)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+/** 第一次用到时从每首歌「第一次 / 最近一次」播放的日子粗略补出以前的趋势（以前没有按天记录） */
+const loadPlayDays = (): PlayDays => {
+  const saved = load<PlayDays | null>('playDays', null)
+  if (saved?.days && saved.since) return saved
+  const days: Record<string, number> = {}
+  for (const st of Object.values(getStats().songs)) {
+    if (!st) continue
+    if (st.first) days[dayKey(st.first)] = (days[dayKey(st.first)] ?? 0) + 1
+    if (st.last && dayKey(st.last) != dayKey(st.first)) days[dayKey(st.last)] = (days[dayKey(st.last)] ?? 0) + 1
+  }
+  const pd = { days, since: dayKey(Date.now()) }
+  save('playDays', pd)
+  return pd
+}
+const bumpPlayDay = (now: number) => {
+  const pd = loadPlayDays()
+  const k = dayKey(now)
+  pd.days[k] = (pd.days[k] ?? 0) + 1
+  const keys = Object.keys(pd.days)
+  if (keys.length > 400) for (const old of keys.sort().slice(0, keys.length - 400)) delete pd.days[old]
+  save('playDays', pd)
+}
+/** 最近 n 天每天的播放次数（从早到晚）；estimatedBefore 之前的日子是估算出来的 */
+export const playTrend = (n = 60) => {
+  const pd = loadPlayDays()
+  const out: Array<{ date: string, plays: number }> = []
+  const today = new Date()
+  today.setHours(12, 0, 0, 0)
+  for (let i = Math.max(7, Math.min(370, n)) - 1; i >= 0; i--) {
+    const k = dayKey(today.getTime() - i * 86400_000)
+    out.push({ date: k, plays: pd.days[k] ?? 0 })
+  }
+  return { days: out, estimatedBefore: pd.since }
+}
+
 export const recentSongs = () => {
   const stats = mergedStats()
   return stats.recent.map(r => stats.songs[r.id] && { ...stats.songs[r.id].s, _playedAt: r.t }).filter(Boolean)
@@ -419,6 +461,7 @@ let tasteMemCache: TasteFingerprint | null = null
 
 export const clearStats = () => {
   save('stats', { songs: {}, recent: [] }, true)
+  save('playDays', { days: {}, since: dayKey(Date.now()) }, true)
   save('statsRemote', {}, true)
   save('daily', null, true)
   save('recMemory', emptyRecMemory(), true)

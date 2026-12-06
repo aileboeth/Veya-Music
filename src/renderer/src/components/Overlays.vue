@@ -4,23 +4,73 @@ import { nextTick, ref, watch } from 'vue'
 import { addSongs, createList, lists } from '../lists'
 import { closeDialog, closeMenu, dialog, dismissToast, listPicker, menu, toast, toasts, type MenuItem, type ToastAction } from '../ui'
 import { isAndroid } from '../platform'
+import { attachSheetDrag, morph, rectOf, reducedMotion } from '../motion'
 import Icon from './Icon.vue'
 
-// ----- 右键菜单：防止超出窗口 -----
+// ----- 右键菜单：防止超出窗口；从胶囊按钮打开时，胶囊流体形变成面板，关闭时再缩回胶囊 -----
 const menuEl = ref<HTMLElement | null>(null)
+const innerEl = ref<HTMLElement | null>(null)
 const pos = ref({ x: 0, y: 0 })
-watch(() => [menu.show, menu.x, menu.y], () => {
-  if (!menu.show) return
-  pos.value = { x: menu.x, y: menu.y }
-  void nextTick(() => {
+const menuOpen = ref(false)
+const morphing = ref(false)
+const closing = ref(false)
+let morphAnchor: HTMLElement | null = null
+let morphSeq = 0
+const MENU_RADIUS = 12
+const resetInline = (el: HTMLElement) => {
+  for (const k of ['width', 'height', 'borderRadius', 'minWidth', 'overflow'] as const) el.style[k] = ''
+  if (innerEl.value) innerEl.value.style.opacity = ''
+}
+const restoreAnchor = () => {
+  if (morphAnchor) morphAnchor.style.opacity = ''
+  morphAnchor = null
+}
+watch(() => [menu.show, menu.x, menu.y], async() => {
+  const seq = ++morphSeq
+  if (!menu.show) {
+    // 关闭：从面板缩回到胶囊，再卸载
     const el = menuEl.value
-    if (!el) return
-    const { offsetWidth: w, offsetHeight: h } = el
-    pos.value = {
-      x: Math.max(8, Math.min(menu.x, window.innerWidth - w - 8)),
-      y: Math.max(8, Math.min(menu.y, window.innerHeight - h - 8)),
+    const anchor = morphAnchor
+    if (el && anchor?.isConnected && !isAndroid) {
+      closing.value = true
+      await morph(el, innerEl.value, rectOf(el), rectOf(anchor), false)
+      if (seq != morphSeq) return
     }
-  })
+    closing.value = false
+    restoreAnchor()
+    menuOpen.value = false
+    return
+  }
+  const anchor = !isAndroid && !reducedMotion() && menu.anchor?.isConnected ? menu.anchor : null
+  if (morphAnchor && morphAnchor != anchor) restoreAnchor()
+  closing.value = false
+  morphing.value = !!anchor
+  menuOpen.value = true
+  pos.value = { x: menu.x, y: menu.y }
+  await nextTick()
+  const el = menuEl.value
+  if (!el || seq != morphSeq) return
+  resetInline(el)
+  const { offsetWidth: w, offsetHeight: h } = el
+  const x = Math.max(8, Math.min(menu.x, window.innerWidth - w - 8))
+  const y = Math.max(8, Math.min(menu.y, window.innerHeight - h - 8))
+  pos.value = { x, y }
+  el.style.left = `${x}px`
+  el.style.top = `${y}px`
+  if (!anchor) return
+  morphAnchor = anchor
+  const from = rectOf(anchor)
+  anchor.style.opacity = '0'
+  await morph(el, innerEl.value, from, { x, y, w, h, r: MENU_RADIUS }, true)
+  if (seq != morphSeq) return
+  resetInline(el)
+})
+// 手机：菜单是底部抽屉，可以拖动，按松手速度决定收起还是弹回
+let detachDrag: (() => void) | null = null
+watch(menuEl, el => {
+  detachDrag?.()
+  detachDrag = null
+  if (el && isAndroid) detachDrag = attachSheetDrag(el, closeMenu, { handle: '.grip' })
 })
 const runItem = (item: MenuItem) => {
   if (item.disabled) return
@@ -89,16 +139,18 @@ const runToastAction = (id: number, act: ToastAction) => {
 
   <!-- 右键菜单 -->
   <div v-if="menu.show" class="menu-mask" :class="{ sheet: isAndroid }" @mousedown="closeMenu" @contextmenu.prevent="closeMenu" />
-  <Transition :name="isAndroid ? 'msheet' : 'menu'">
-    <div v-if="menu.show" ref="menuEl" class="menu" :class="{ sheet: isAndroid }" :style="isAndroid ? {} : { left: pos.x + 'px', top: pos.y + 'px' }">
+  <Transition :name="isAndroid ? 'msheet' : morphing ? 'none' : 'menu'" :css="isAndroid || !morphing">
+    <div v-if="menuOpen" ref="menuEl" class="menu" :class="{ sheet: isAndroid, closing }" :style="isAndroid ? {} : { left: pos.x + 'px', top: pos.y + 'px' }">
       <div v-if="isAndroid" class="grip" />
-      <template v-for="(item, i) in menu.items" :key="i">
-        <div v-if="item.divider" class="divider" />
-        <button v-else class="item" :class="{ danger: item.danger, disabled: item.disabled }" @click="runItem(item)">
-          <span class="ic"><Icon v-if="item.icon" :name="item.icon" :size="16" /></span>
-          <span class="ellipsis">{{ item.label }}</span>
-        </button>
-      </template>
+      <div ref="innerEl" class="menu-inner">
+        <template v-for="(item, i) in menu.items" :key="i">
+          <div v-if="item.divider" class="divider" />
+          <button v-else class="item" :class="{ danger: item.danger, disabled: item.disabled }" @click="runItem(item)">
+            <span class="ic"><Icon v-if="item.icon" :name="item.icon" :size="16" /></span>
+            <span class="ellipsis">{{ item.label }}</span>
+          </button>
+        </template>
+      </div>
     </div>
   </Transition>
 
@@ -147,7 +199,6 @@ const runToastAction = (id: number, act: ToastAction) => {
 .toast-acts { display: inline-flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
 .toast-btn { height: 26px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 600; color: #fff; background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.22); white-space: nowrap; transition: background .15s, transform .1s; }
 .toast-btn:hover { background: rgba(255, 255, 255, 0.26); }
-.toast-btn:active { transform: scale(0.96); }
 .toast-btn.primary { background: rgba(91, 147, 255, 0.34); border-color: rgba(130, 175, 255, 0.52); color: #e2eeff; }
 .toast-btn.primary:hover { background: rgba(91, 147, 255, 0.48); }
 .toast.error { background: rgba(190, 40, 50, 0.94); }
@@ -157,6 +208,9 @@ const runToastAction = (id: number, act: ToastAction) => {
 
 .menu-mask { position: fixed; inset: 0; z-index: 150; }
 .menu { position: fixed; z-index: 151; min-width: 190px; max-width: 280px; padding: 6px; border-radius: 12px; background: var(--panel-strong); border: 1px solid var(--border); box-shadow: var(--shadow); backdrop-filter: blur(30px); }
+.menu.closing { pointer-events: none; }
+.menu-inner { min-width: 178px; }
+.menu.sheet .menu-inner { min-width: 0; }
 .item { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 10px 0 6px; border-radius: 8px; text-align: left; font-size: 13px; }
 .item:hover { background: var(--active); color: var(--accent); }
 .item.danger { color: var(--danger); }

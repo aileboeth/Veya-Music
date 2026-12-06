@@ -42,6 +42,17 @@ const filtered = computed(() => {
   return list.filter(({ song }) => `${song.name} ${song.singer} ${song.albumName}`.toLowerCase().includes(kw))
 })
 
+// 列表第一次出现（或从空变成有歌）时，可见的几行交错弹入；之后滚动新出现的行不再播放
+const entering = ref(false)
+let enterTimer: any = null
+const playEnter = () => {
+  clearTimeout(enterTimer)
+  entering.value = true
+  enterTimer = setTimeout(() => { entering.value = false }, 24 * 32 + 900)
+}
+watch(() => props.songs.length > 0, has => { if (has) playEnter() }, { immediate: true })
+onBeforeUnmount(() => clearTimeout(enterTimer))
+
 const range = computed(() => {
   const start = Math.max(0, Math.floor((scrollTop.value - listTop.value) / ROW_H) - 6)
   const end = Math.min(filtered.value.length, Math.ceil((scrollTop.value - listTop.value + viewH.value) / ROW_H) + 6)
@@ -200,7 +211,7 @@ watch(filtered, rows => {
     </div>
 
     <div ref="body" class="body" :style="{ height: filtered.length * ROW_H + 'px' }">
-      <div class="rows" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
+      <div class="rows" :class="{ 'stagger-in': entering }" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
         <div
           v-for="(row, i) in visible" :key="`${row.song.id}-${row.index}`"
           class="song-row" :class="{ playing: player.song?.id == row.song.id, flash: flashId == row.song.id, managing: manage, picked: manage && picked.has(row.song.id) }"
