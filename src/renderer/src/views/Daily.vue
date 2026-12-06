@@ -49,7 +49,7 @@ const saveAs = () => {
 <template>
   <Page>
     <div class="list-hero">
-      <div class="hero-icon date"><b>{{ today.getDate() }}</b><span>{{ today.getMonth() + 1 }} 月</span></div>
+      <div v-tilt="{ max: 7, lift: 3 }" class="hero-icon date"><b>{{ today.getDate() }}</b><span>{{ today.getMonth() + 1 }} 月</span></div>
       <div class="hero-info">
         <div class="hero-tag">{{ cold ? '为你推荐 · 每天凌晨 4 点更新' : '80% 口味新歌 + 20% 曲库重温 · 每天凌晨 4 点更新' }}</div>
         <h1>每日推荐</h1>

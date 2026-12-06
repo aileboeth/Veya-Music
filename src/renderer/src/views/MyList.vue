@@ -51,10 +51,19 @@ const songs = computed(() => {
   return out
 })
 const sortName = computed(() => SORTS.find(s => s.id == (settings.myListSort ?? 'default'))?.name ?? '默认顺序')
-const sortMenu = (e: MouseEvent) => openMenu(e, SORTS.map(s => ({
-  label: (s.id == (settings.myListSort ?? 'default') ? '✓ ' : '　 ') + s.name,
-  action: () => { settings.myListSort = s.id; if (s.id == 'plays' || s.id == 'recent') loadCounts() },
-})))
+/** 从按钮正下方弹出，电脑版由胶囊按钮流体形变成面板 */
+const below = (e: MouseEvent) => {
+  const btn = e.currentTarget as HTMLElement | null
+  const r = btn?.getBoundingClientRect()
+  return { at: r ? { x: r.left, y: r.bottom + 6 } : e, anchor: btn }
+}
+const sortMenu = (e: MouseEvent) => {
+  const { at, anchor } = below(e)
+  openMenu(at, SORTS.map(s => ({
+    label: (s.id == (settings.myListSort ?? 'default') ? '✓ ' : '　 ') + s.name,
+    action: () => { settings.myListSort = s.id; if (s.id == 'plays' || s.id == 'recent') loadCounts() },
+  })), { anchor })
+}
 const queueSource = computed(() => ({ type: 'mylist', name: list.value?.name ?? '', route: { name: 'mylist', params: { id: props.params.id } } }))
 const cover = computed(() => songs.value.find(s => s.img)?.img)
 const syncing = ref(false)
@@ -89,7 +98,8 @@ const sync = async(force = false) => {
 
 const more = (e: MouseEvent) => {
   const l = list.value!
-  openMenu(e, [
+  const { at, anchor } = below(e)
+  openMenu(at, [
     { label: '添加到播放队列', icon: 'queue', disabled: !songs.value.length, action: () => enqueue(songs.value) },
     { label: '下载全部', icon: 'download', disabled: !songs.value.length, action: async() => {
       if (await confirmDialog(`下载全部 ${songs.value.length} 首歌曲？`, '会按「设置 → 下载」里选择的音质依次下载。')) void download(songs.value)
@@ -130,16 +140,16 @@ const more = (e: MouseEvent) => {
       removeList(l.id)
       go('discover')
     } },
-  ])
+  ], { anchor })
 }
 </script>
 
 <template>
   <Page v-if="list">
     <div class="list-hero">
-      <div v-if="list.id == 'love'" class="hero-icon love"><Icon name="heart-fill" :size="64" /></div>
-      <Cover v-else-if="cover" class="hero-cover" :src="cover" :text="list.name" :size="150" :radius="20" :px="500" />
-      <div v-else class="hero-icon"><Icon name="music" :size="60" /></div>
+      <div v-if="list.id == 'love'" v-tilt="{ max: 7, lift: 3 }" class="hero-icon love" data-shared="mylist-cover"><Icon name="heart-fill" :size="64" /></div>
+      <Cover v-else-if="cover" v-tilt="{ max: 7, lift: 3 }" class="hero-cover" data-shared="mylist-cover" :src="cover" :text="list.name" :size="150" :radius="20" :px="500" />
+      <div v-else v-tilt="{ max: 7, lift: 3 }" class="hero-icon" data-shared="mylist-cover"><Icon name="music" :size="60" /></div>
       <div class="hero-info">
         <div class="hero-tag">
           <span>我的歌单<template v-if="list.source"> · 收藏自{{ sourceName(list.source) }}</template></span>

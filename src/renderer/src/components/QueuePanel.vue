@@ -8,6 +8,7 @@ import { REC_MODES, settings, type RecMode } from '../settings'
 import { openSongMenu } from '../songMenu'
 import { go, pickListFor } from '../ui'
 import Icon from './Icon.vue'
+import Odometer from './Odometer.vue'
 
 const ROW_H = 50
 const scroller = ref<HTMLElement | null>(null)
@@ -48,11 +49,21 @@ watch(scroller, el => {
   ro.observe(el)
 })
 onBeforeUnmount(() => ro?.disconnect())
+// 打开时这一屏的行交错弹入；播完就摘掉，之后滚动 / 增删不再重播
+const entering = ref(false)
+let enterTimer: ReturnType<typeof setTimeout> | undefined
 watch(() => player.showQueue, show => {
+  clearTimeout(enterTimer)
+  entering.value = false
   if (!show) return
   scrollTop.value = 0
-  void nextTick(() => locate())
+  void nextTick(() => {
+    locate()
+    entering.value = true
+    enterTimer = setTimeout(() => { entering.value = false }, 24 * 32 + 900)
+  })
 })
+onBeforeUnmount(() => clearTimeout(enterTimer))
 
 const gotoSource = () => {
   const route = player.source?.route
@@ -91,7 +102,7 @@ const canDislikeRow = (song: Song) => {
     <aside v-if="player.showQueue" class="queue">
       <header>
         <div>
-          <div class="title">播放队列 <small>{{ player.queue.length }} 首</small></div>
+          <div class="title">播放队列 <small><Odometer :value="player.queue.length" /> 首</small></div>
           <button v-if="player.source" class="from ellipsis" :disabled="!player.source.route" @click="gotoSource">
             {{ player.radio ? '随心听' : '来自' }}：{{ player.source.name }}
           </button>
@@ -117,7 +128,7 @@ const canDislikeRow = (song: Song) => {
       </div>
       <div ref="scroller" class="scroll" @scroll.passive="scrollTop = scroller!.scrollTop">
         <div :style="{ height: player.queue.length * ROW_H + 'px', position: 'relative' }">
-          <div class="rows" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
+          <div class="rows" :class="{ 'stagger-in': entering }" :style="{ transform: `translateY(${range.start * ROW_H}px)` }">
             <div
               v-for="row in visible" :key="`${row.song.id}-${row.index}`" class="q-row" :class="{ current: row.index == player.index }"
               @contextmenu="openSongMenu($event, row.song, { recommend: canDislikeRow(row.song), play: () => playQueueIndex(row.index), onDislike: wholeSinger => dislikeQueueIndex(row.index, wholeSinger) })"

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 手机版底部的迷你播放条：点一下打开播放页，左右滑切歌
 import { computed, ref } from 'vue'
+import { flyShared } from '../motion'
 import { dislikeCurrent, isDislikeable, next, player, prev, toggle } from '../player'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
@@ -9,6 +10,16 @@ const progress = computed(() => player.duration > 0 ? Math.min(1, player.time / 
 const C = 2 * Math.PI * 17
 const line = computed(() => player.lyric[player.lyricIndex]?.text ?? '')
 const canDislike = computed(() => isDislikeable(player.song))
+
+// 共享元素转场：小封面飞到播放页的大封面。播放页是从底下滑上来的，测量那一刻要扣掉它还没滑完的位移
+const root = ref<HTMLElement | null>(null)
+const openNowPlaying = () => {
+  if (player.showNowPlaying) return
+  void flyShared(root.value?.querySelector<HTMLElement>('.cv') ?? null, '.mnp .big', () => { player.showNowPlaying = true }, {
+    hideSource: true,
+    targetOffsetY: t => t.closest<HTMLElement>('.mnp')?.getBoundingClientRect().top ?? 0,
+  })
+}
 
 let x0 = 0
 let y0 = 0
@@ -63,7 +74,7 @@ const onCancel = () => {
 </script>
 
 <template>
-  <div v-if="player.song" class="mini" @touchstart.passive="onStart" @touchmove.passive="onMove" @touchend="onEnd" @touchcancel="onCancel" @click="player.showNowPlaying = true">
+  <div v-if="player.song" ref="root" class="mini" @touchstart.passive="onStart" @touchmove.passive="onMove" @touchend="onEnd" @touchcancel="onCancel" @click="openNowPlaying">
     <div class="inner" :style="{ transform: dx ? `translateX(${dx * 0.5}px)` : '', opacity: dx ? Math.max(0.4, 1 - Math.abs(dx) / 220) : 1 }">
       <Cover class="cv" :class="{ spin: player.playing }" :src="player.cover" :text="player.song.name" :size="42" :radius="21" />
       <div class="meta">

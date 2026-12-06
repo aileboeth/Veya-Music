@@ -286,7 +286,7 @@ const exportDiagLog = async(mode: 'copy' | 'share') => {
 </script>
 
 <template>
-  <Page>
+  <Page class="rise-in">
     <h1 class="page-title">设置</h1>
 
     <section>
@@ -550,7 +550,7 @@ const exportDiagLog = async(mode: 'copy' | 'share') => {
           <button class="btn small" @click="exportDiagLog('share')">分享</button>
         </div>
       </div>
-      <button class="item about-row" @click="go('about')">
+      <button class="item about-row press-soft"@click="go('about')">
         <div><b>关于 Veya Music</b><span>作者、开源地址和协议、致谢、免责声明</span></div>
         <Icon name="forward" :size="18" />
       </button>

@@ -58,7 +58,7 @@ const downloadAll = async() => {
 <template>
   <Page>
     <div class="list-hero">
-      <Cover class="hero-cover" data-shared="list-cover" :src="img" :text="name" :size="170" :radius="20" :px="500" />
+      <Cover v-tilt="{ max: 7, lift: 3 }" class="hero-cover" data-shared="list-cover" :src="img" :text="name" :size="170" :radius="20" :px="500" />
       <div class="hero-info">
         <div class="hero-tag">{{ sourceName(params.source) }}歌单<template v-if="info.author"> · {{ info.author }}</template><template v-if="info.play_count"> · {{ info.play_count }} 次播放</template></div>
         <h1>{{ name }}</h1>

@@ -3,7 +3,9 @@
 import { computed } from 'vue'
 import Cover from '../components/Cover.vue'
 import Icon from '../components/Icon.vue'
+import Odometer from '../components/Odometer.vue'
 import Page from '../components/Page.vue'
+import { flyShared } from '../motion'
 import { createList, lists, removeList, type MyList } from '../lists'
 import { player, playList, startSmartRadio, switchRadioMode, toggle } from '../player'
 import { REC_MODES, settings, type RecMode } from '../settings'
@@ -38,6 +40,11 @@ const listMenu = (e: MouseEvent, l: MyList) => openMenu(e, [
     toast('歌单已删除')
   } },
 ])
+// 共享元素转场：行里的小封面飞到歌单页的大封面，歌单页从这一行的位置放大出来
+const openList = (e: MouseEvent, l: MyList) => {
+  const pic = (e.currentTarget as HTMLElement | null)?.querySelector<HTMLElement>('.cover, .pic') ?? null
+  void flyShared(pic, '[data-shared="mylist-cover"]', () => go('mylist', { id: l.id }), { page: t => t.closest('.page') })
+}
 const isPlayingList = (id: string) => player.source?.route?.name == 'mylist' && player.source.route.params.id == id
 
 const activeMode = computed<RecMode>(() => (player.radio && player.radioMode) ? player.radioMode : (settings.recMode ?? 'recommend'))
@@ -65,11 +72,11 @@ const pickMode = (mode: RecMode) => {
       <Icon name="forward" :size="18" />
     </button>
 
-    <div class="quick">
-      <button @click="go('daily')"><span class="q daily"><Icon name="daily" :size="22" /></span><span class="q-txt ellipsis">每日推荐</span></button>
-      <button @click="tapQuickRadio"><span class="q radio" :class="{ on: player.radio }"><Icon name="radio" :size="22" /></span><span class="q-txt ellipsis">随心听·{{ activeModeMeta.short }}</span></button>
-      <button @click="go('recent')"><span class="q recent"><Icon name="clock" :size="22" /></span><span class="q-txt ellipsis">最近播放</span></button>
-      <button @click="go('downloads')"><span class="q dl"><Icon name="download" :size="22" /></span><span class="q-txt ellipsis">下载</span></button>
+    <div class="quick rise-in">
+      <button class="press" @click="go('daily')"><span class="q daily"><Icon name="daily" :size="22" /></span><span class="q-txt ellipsis">每日推荐</span></button>
+      <button class="press" @click="tapQuickRadio"><span class="q radio" :class="{ on: player.radio }"><Icon name="radio" :size="22" /></span><span class="q-txt ellipsis">随心听·{{ activeModeMeta.short }}</span></button>
+      <button class="press" @click="go('recent')"><span class="q recent"><Icon name="clock" :size="22" /></span><span class="q-txt ellipsis">最近播放</span></button>
+      <button class="press" @click="go('downloads')"><span class="q dl"><Icon name="download" :size="22" /></span><span class="q-txt ellipsis">下载</span></button>
     </div>
 
     <div class="radio-strip">
@@ -90,12 +97,12 @@ const pickMode = (mode: RecMode) => {
       </div>
     </div>
 
-    <div class="section-title">我的歌单 <small>{{ lists.length }}</small><span class="spacer" />
+    <div class="section-title">我的歌单 <small><Odometer :value="lists.length" /></small><span class="spacer" />
       <button class="icon-btn" title="导入歌单" @click="openImport"><Icon name="link" :size="19" /></button>
       <button class="icon-btn" title="新建歌单" @click="newList"><Icon name="plus" :size="20" /></button>
     </div>
-    <div class="lists">
-      <div v-for="l in lists" :key="l.id" class="l-row" @click="go('mylist', { id: l.id })" @contextmenu="listMenu($event, l)">
+    <div class="lists rise-in">
+      <div v-for="l in lists" :key="l.id" class="l-row" @click="openList($event, l)" @contextmenu="listMenu($event, l)">
         <span v-if="l.id == 'love'" class="pic love"><Icon name="heart-fill" :size="22" /></span>
         <Cover v-else-if="coverOf(l)" :src="coverOf(l)" :text="l.name" :size="50" :radius="12" />
         <span v-else class="pic"><Icon name="music" :size="22" /></span>

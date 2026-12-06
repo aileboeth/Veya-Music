@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 歌单筛选条：排序（默认 / 播放最多 / 收藏最多）+ 最少播放量
 import { PLAY_STEPS, type ListFilter } from '../listFilter'
+import Odometer from './Odometer.vue'
 
 const props = defineProps<{ filter: ListFilter, shown?: number, total?: number }>()
 const f = props.filter
@@ -17,7 +18,7 @@ const f = props.filter
       <span class="lbl">播放量</span>
       <button v-for="s in PLAY_STEPS" :key="s.v" class="chip" :class="{ on: f.minPlay == s.v }" @click="f.minPlay = s.v">{{ s.name }}</button>
     </div>
-    <span v-if="f.minPlay && total" class="hint">已加载 {{ total }} 个，显示 {{ shown }} 个</span>
+    <span v-if="f.minPlay && total" class="hint">已加载 <Odometer :value="total" /> 个，显示 <Odometer :value="shown ?? 0" /> 个</span>
   </div>
 </template>
 

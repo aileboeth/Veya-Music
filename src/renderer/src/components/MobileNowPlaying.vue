@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { formatTime, qualityName, QUALITYS, sourceName, thumb } from '../api'
 import { isLoved, toggleLove } from '../lists'
 import { dislikeCurrent, getTime, isDislikeable, modeNames, next, player, playModes, prev, seek, setMode, setQuality, startRadio, switchRadioMode, toggle, toggleDesktopLyric } from '../player'
+import { flyShared } from '../motion'
 import { REC_MODES, settings, type RecMode } from '../settings'
 import { sleepLeft, sleepState } from '../sleep'
 import { download } from '../songMenu'
@@ -97,6 +98,12 @@ const onTouchCancel = () => {
   dragY.value = 0
 }
 watch(() => player.showNowPlaying, v => { if (!v) onTouchCancel() })
+// 收起：大封面飞回底部迷你条的小封面（去程在 MiniPlayer 里）。flush: 'pre' 时播放页还没卸载，能量到大封面
+watch(() => player.showNowPlaying, (open, was) => {
+  if (open || !was || !player.song) return
+  const big = document.querySelector<HTMLElement>('.mnp .big')
+  void flyShared(big, '.mini .cv', () => {}, { hideSource: true })
+}, { flush: 'pre' })
 
 const bgStyle = computed(() => {
   if (!player.cover) return {}

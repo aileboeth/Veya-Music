@@ -131,7 +131,7 @@ const openByLink = async() => {
       <button class="btn small primary" title="把其他音乐 App 的歌单导入到「我的歌单」" @click="openImport"><Icon name="download" :size="15" />导入歌单</button>
     </div>
 
-    <div class="tags">
+    <div class="tags rise-in">
       <button class="chip" :class="{ on: !tag }" @click="setTag(null)">全部</button>
       <button v-for="t in meta.hotTag" :key="t.id" class="chip" :class="{ on: tag?.id == t.id }" @click="setTag(t)">{{ t.name }}</button>
       <button v-if="tag && !meta.hotTag.some(t => t.id == tag!.id)" class="chip on">{{ tag.name }}</button>

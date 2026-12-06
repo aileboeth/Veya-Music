@@ -105,7 +105,9 @@ const clamp01 = (t: number) => Math.max(0, Math.min(1, t))
 
 // ---------------- 按压：scale(0.96) 压下 + 内阴影，松手带超调回弹 ----------------
 // 用独立的 scale 属性做，不碰各组件自己的 transform（悬停上浮、旋转等照常生效）
-const PRESS_SEL = '.btn, .icon-btn, .chip, .tabs > button, .play, .hero-play, .mode, .mode-pill, .quality, .radio-pill, .pill, .g-play, .toast-btn, .play-btn, .tab, .mini-play, .press'
+const PRESS_SEL = '.btn, .icon-btn, .chip, .tabs > button, .play, .hero-play, .mode, .mode-pill, .quality, .radio-pill, .pill, .g-play, .toast-btn, .play-btn, .tab, .mini-play, .press, .press-soft, .nav-item, .b-item, .rs-pill, .l-row, .sync-card'
+/** 整行 / 整张卡片：面积大，压到 0.96 太猛，只压一点点 */
+const SOFT_SEL = '.l-row, .sync-card, .press-soft'
 const pressAnims = new WeakMap<HTMLElement, Animation>()
 let pressed: HTMLElement | null = null
 
@@ -131,7 +133,8 @@ export const installPress = () => {
     el.classList.add('pressing')
     const cur = parseFloat(getComputedStyle(el).scale) || 1
     pressAnims.get(el)?.cancel()
-    pressAnims.set(el, el.animate([{ scale: String(cur) }, { scale: '0.96' }], { duration: 90, easing: 'cubic-bezier(.2, .8, .3, 1)', fill: 'forwards' }))
+    const depth = el.matches(SOFT_SEL) ? '0.985' : '0.96'
+    pressAnims.set(el, el.animate([{ scale: String(cur) }, { scale: depth }], { duration: 90, easing: 'cubic-bezier(.2, .8, .3, 1)', fill: 'forwards' }))
   }, { capture: true, passive: true })
   for (const type of ['pointerup', 'pointercancel', 'dragstart'] as const) document.addEventListener(type, releasePress, { capture: true, passive: true })
   window.addEventListener('blur', releasePress)
@@ -229,8 +232,8 @@ export interface FlyOpts {
   toRadius?: number
   /** 目标页面容器：跟着从卡片位置放大到全尺寸 */
   page?: (target: HTMLElement) => HTMLElement | null
-  /** 终点测量时要扣掉的位移（例如目标所在面板还带着入场动画的位移） */
-  targetOffsetY?: number
+  /** 终点测量时要扣掉的位移（例如目标所在面板还带着入场动画的位移）；传函数时在测量那一刻按目标算 */
+  targetOffsetY?: number | ((target: HTMLElement) => number)
   /** 飞行时把起点元素藏起来 */
   hideSource?: boolean
 }
@@ -281,7 +284,8 @@ export const flyShared = async(from: HTMLElement | null, targetSel: string, navi
     return
   }
   const r1 = target.getBoundingClientRect()
-  const top1 = r1.top - (opts.targetOffsetY ?? 0)
+  const offY = typeof opts.targetOffsetY == 'function' ? opts.targetOffsetY(target) : (opts.targetOffsetY ?? 0)
+  const top1 = r1.top - offY
   const r1radius = opts.toRadius ?? (parseFloat(getComputedStyle(target).borderTopLeftRadius) || r0radius)
   target.style.visibility = 'hidden'
 

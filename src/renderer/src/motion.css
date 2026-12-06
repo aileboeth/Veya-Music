@@ -5,7 +5,9 @@
 .radio-pill.pressing, .pill.pressing, .toast-btn.pressing, .mode.pressing, .tabs > button.pressing, .mini-play.pressing {
   box-shadow: inset 0 2px 6px rgba(10, 20, 50, 0.22), inset 0 0 0 1px rgba(10, 20, 50, 0.05) !important;
 }
-.icon-btn.pressing { box-shadow: inset 0 1px 4px rgba(10, 20, 50, 0.16); }
+.icon-btn.pressing, .nav-item.pressing, .b-item.pressing, .rs-pill.pressing, .press.pressing { box-shadow: inset 0 1px 4px rgba(10, 20, 50, 0.16); }
+/* 整行 / 整张卡片的按压：只压一点点、阴影更淡，不像按钮那样「陷下去」 */
+.l-row.pressing, .sync-card.pressing, .press-soft.pressing { box-shadow: inset 0 1px 3px rgba(10, 20, 50, 0.1); }
 
 /* ---------- 3D 倾斜：跟随指针的径向反射流光 ---------- */
 /* pan-y：竖着划照常滚动页面；横着移动时浏览器不抢手势，卡片可以一直跟着手指倾斜 */
@@ -29,14 +31,23 @@
   animation-timing-function: linear(0, 0.111, 0.334, 0.57, 0.767, 0.908, 0.995, 1.038, 1.052, 1.049, 1.038, 1.026, 1.015, 1.007, 1.001, 0.998, 0.997, 0.997, 0.998, 0.998, 0.999, 1, 1);
   animation-delay: calc(var(--i, 0) * 32ms + 30ms);
 }
-.stagger-in > :nth-child(1), .card-grid > :nth-child(1) { --i: 0; } .stagger-in > :nth-child(2), .card-grid > :nth-child(2) { --i: 1; } .stagger-in > :nth-child(3), .card-grid > :nth-child(3) { --i: 2; }
-.stagger-in > :nth-child(4), .card-grid > :nth-child(4) { --i: 3; } .stagger-in > :nth-child(5), .card-grid > :nth-child(5) { --i: 4; } .stagger-in > :nth-child(6), .card-grid > :nth-child(6) { --i: 5; }
-.stagger-in > :nth-child(7), .card-grid > :nth-child(7) { --i: 6; } .stagger-in > :nth-child(8), .card-grid > :nth-child(8) { --i: 7; } .stagger-in > :nth-child(9), .card-grid > :nth-child(9) { --i: 8; }
-.stagger-in > :nth-child(10), .card-grid > :nth-child(10) { --i: 9; } .stagger-in > :nth-child(11), .card-grid > :nth-child(11) { --i: 10; } .stagger-in > :nth-child(12), .card-grid > :nth-child(12) { --i: 11; }
-.stagger-in > :nth-child(13), .card-grid > :nth-child(13) { --i: 12; } .stagger-in > :nth-child(14), .card-grid > :nth-child(14) { --i: 13; } .stagger-in > :nth-child(15), .card-grid > :nth-child(15) { --i: 14; }
-.stagger-in > :nth-child(16), .card-grid > :nth-child(16) { --i: 15; } .stagger-in > :nth-child(17), .card-grid > :nth-child(17) { --i: 16; } .stagger-in > :nth-child(18), .card-grid > :nth-child(18) { --i: 17; }
-.stagger-in > :nth-child(19), .card-grid > :nth-child(19) { --i: 18; } .stagger-in > :nth-child(20), .card-grid > :nth-child(20) { --i: 19; } .stagger-in > :nth-child(21), .card-grid > :nth-child(21) { --i: 20; }
-.stagger-in > :nth-child(22), .card-grid > :nth-child(22) { --i: 21; } .stagger-in > :nth-child(23), .card-grid > :nth-child(23) { --i: 22; } .stagger-in > :nth-child(24), .card-grid > :nth-child(24) { --i: 23; }
+/* 页面级入场（设置、关于、下载、榜单列表、「我的」等）：同样的交错弹入，但只在开始前保持起始帧（backwards），
+   播完就把 transform / opacity 还给元素自己，不会压住子元素原有的变换；KeepAlive 页面切回来时会重新播一遍 */
+.rise-in > * {
+  animation: veya-rise .72s backwards;
+  animation-timing-function: cubic-bezier(.34, 1.3, .64, 1);
+  animation-timing-function: linear(0, 0.111, 0.334, 0.57, 0.767, 0.908, 0.995, 1.038, 1.052, 1.049, 1.038, 1.026, 1.015, 1.007, 1.001, 0.998, 0.997, 0.997, 0.998, 0.998, 0.999, 1, 1);
+  animation-delay: calc(min(var(--i, 0), 14) * 34ms + 20ms);
+}
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(1) { --i: 0; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(2) { --i: 1; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(3) { --i: 2; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(4) { --i: 3; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(5) { --i: 4; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(6) { --i: 5; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(7) { --i: 6; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(8) { --i: 7; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(9) { --i: 8; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(10) { --i: 9; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(11) { --i: 10; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(12) { --i: 11; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(13) { --i: 12; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(14) { --i: 13; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(15) { --i: 14; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(16) { --i: 15; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(17) { --i: 16; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(18) { --i: 17; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(19) { --i: 18; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(20) { --i: 19; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(21) { --i: 20; }
+.rise-in > :nth-child(n+25) { --i: 14; }
+:is(.stagger-in, .card-grid, .rise-in) > :nth-child(22) { --i: 21; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(23) { --i: 22; } :is(.stagger-in, .card-grid, .rise-in) > :nth-child(24) { --i: 23; }
 
 /* ---------- 正在播放的大卡：旋转渐变描边 ---------- */
 @property --veya-ang { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
@@ -56,8 +67,11 @@
 /* 播放页盖住主界面时，后面的循环动画不用再跑 */
 .np-open .live-ring::before, .np-open .live-glow { animation-play-state: paused !important; }
 
+/* 歌单页 / 每日推荐的大封面也能倾斜：给流光层一个定位参照 */
+.list-hero .tilt { position: relative; }
+
 @media (prefers-reduced-motion: reduce) {
-  .stagger-in > *, .card-grid > * { animation: none; }
+  .stagger-in > *, .card-grid > *, .rise-in > * { animation: none; }
   .live-ring.live::before { animation: none; }
   .tilt::after { display: none; }
 }

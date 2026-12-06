@@ -77,7 +77,7 @@ watch(boardId, loadSongs)
       <div class="tabs src">
         <button v-for="s in SOURCES" :key="s.id" :class="{ on: source == s.id }" @click="source = s.id">{{ s.name }}</button>
       </div>
-      <div class="b-list">
+      <div class="b-list rise-in">
         <button v-for="b in boards" :key="b.id" class="b-item ellipsis" :class="{ on: b.id == boardId }" @click="boardId = b.id">{{ b.name }}</button>
       </div>
     </div>

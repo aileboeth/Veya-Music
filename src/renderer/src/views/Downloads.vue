@@ -52,6 +52,7 @@ const size = (n: number) => n ? `${(n / 1048576).toFixed(1)} MB` : ''
       <div>还没有下载任务</div>
       <div>在歌曲上右键选择「下载」即可</div>
     </div>
+    <div class="tasks rise-in">
     <div v-for="t in tasks" :key="t.id" class="task" :class="t.status">
       <Cover :src="t.song.img" :text="t.song.name" :size="44" :radius="9" />
       <div class="info">
@@ -67,6 +68,7 @@ const size = (n: number) => n ? `${(n / 1048576).toFixed(1)} MB` : ''
       <button v-if="t.status == 'error' || t.status == 'canceled'" class="icon-btn" title="重试" @click="api('dl.retry', t.id)"><Icon name="refresh" /></button>
       <button v-if="t.status == 'running' || t.status == 'waiting'" class="icon-btn" title="取消" @click="api('dl.cancel', t.id)"><Icon name="close" /></button>
       <button v-else class="icon-btn" title="移除记录（不删除文件）" @click="api('dl.remove', t.id)"><Icon name="trash" /></button>
+    </div>
     </div>
   </Page>
 </template>
