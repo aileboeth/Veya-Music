@@ -38,6 +38,13 @@ export interface Domain {
 }
 
 const isObj = (v: any) => v && typeof v == 'object' && !Array.isArray(v)
+const SONG_META_KEYS = ['_reason', '_playedAt', '_rec', '_revisit', '_bucketId', '_bucketIds', '_comfort', '_channel', '_seedKey', '_playlistId', '_pop'] as const
+const stripSongMeta = (song: any) => {
+  if (!isObj(song) || !SONG_META_KEYS.some(k => k in song)) return song
+  const rest = { ...song }
+  for (const k of SONG_META_KEYS) delete rest[k]
+  return rest
+}
 const shortHash = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 24)
 /** 超长键段折为 #<sha256>（encodeURIComponent 永不输出裸 #，不会与正常键冲突），确保记录键不超过服务端 512 字节上限 */
 const safePart = (raw: string, maxLen: number) => {
@@ -74,8 +81,7 @@ const lists: Domain = {
       }
       const sp = assignPositions(ids, old)
       for (const s of songs) {
-        const { _reason, _playedAt, _rec, _revisit, _bucketId, _bucketIds, _comfort, _channel, _seedKey, _playlistId, _pop, ...song } = s
-        out.set(songKey(l.id, s.id), { v: { s: song, p: sp.get(s.id) } })
+        out.set(songKey(l.id, s.id), { v: { s: stripSongMeta(s), p: sp.get(s.id) } })
       }
     }
     return out
@@ -166,7 +172,12 @@ const stats: Domain = {
     const st = load<any>('stats', { songs: {}, recent: [] })
     for (const [id, s] of Object.entries<any>(st?.songs ?? {})) {
       const k = statsKey(ctx.device, id)
-      const v = k.includes('/#') && isObj(s) && !s.id ? { ...s, id } : s
+      let v = s
+      if (isObj(s)) {
+        const cleanS = isObj(s.s) ? stripSongMeta(s.s) : s.s
+        const needId = k.includes('/#') && !s.id
+        if (cleanS !== s.s || needId) v = { ...s, ...(needId ? { id } : {}), s: cleanS }
+      }
       out.set(k, { v })
     }
     return out

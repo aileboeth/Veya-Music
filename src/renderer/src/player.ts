@@ -55,7 +55,7 @@ const bucketsOf = (song: Song): string[] => {
   return out
 }
 const isProtectedRevisit = (song: Song | null | undefined): boolean =>
-  !!song && (!!song._comfort || !!song._revisit || (!!song._reason && COMFORT_REASONS.has(song._reason)))
+  !!song && (!!song._comfort || !!song._revisit || isLoved(song) || (!!song._reason && COMFORT_REASONS.has(song._reason)))
 const resolveSource = (from?: string | QueueSource): QueueSource => {
   if (!from) return { type: 'normal', name: '单曲播放' }
   if (typeof from == 'string') {
@@ -88,7 +88,7 @@ export const player = reactive({
 })
 
 export const isDislikeable = (song: Song | null | undefined): boolean => {
-  if (!song || song._comfort || song._revisit) return false
+  if (!song || song._comfort || song._revisit || isLoved(song)) return false
   if (player.radio && player.radioMode === 'comfort') return false
   if (song._reason && COMFORT_REASONS.has(song._reason)) return false
   return (player.radio && player.radioMode !== 'comfort') || !!song._rec || !!song._reason || player.source?.type == 'daily'
@@ -323,11 +323,13 @@ const loadSong = async(song: Song, autoplay = true, startAt = 0, refresh = false
   const tk = ++token
   wantPlay = autoplay
   if (nativeAudio) {
-    // 取消上一首正在进行的预加载，避免旧任务延迟回来把错误的下一首塞进原生队列
+    // 取消上一首正在进行的预加载并清空旧预取表（下方 prepareSwitch/clearAudioSrc 会清原生队列），避免在途事件与旧预取串台
     prefetchToken++
     prefetchRunning = false
     clearPrefetchRetry()
     activePrefetchKey = ''
+    prefetchedQueue = []
+    lastPrefetched = null
   }
   if (!recheck) {
     mismatchScripts = []
@@ -630,6 +632,7 @@ const prefetchNext = async(force = false, fromRetry = false) => {
   if (!expected.length) {
     prefetchRunning = false
     prefetchedQueue = []
+    lastPrefetched = null
     syncNativeNextQueue()
     return
   }
@@ -642,19 +645,22 @@ const prefetchNext = async(force = false, fromRetry = false) => {
   }
   const built: PrefetchItem[] = []
   let reusedCount = 0
+  let minLoadId = nativeAudio.currentLoadId
   for (const idx of expected) {
     const song = player.queue[idx]
     if (!song) continue
     const hit = reusable.get(song.id)
     if (hit) {
-      built.push({ ...hit, index: idx, song })
+      const loadId = hit.loadId > minLoadId ? hit.loadId : nativeAudio.allocLoadId()
+      minLoadId = loadId
+      built.push({ ...hit, index: idx, song, loadId })
       reusedCount++
     } else {
       break
     }
   }
   prefetchedQueue = built
-  if (built.length) lastPrefetched = built[0]
+  lastPrefetched = built[0] ?? null
   syncNativeNextQueue()
 
   if (built.length >= expected.length) {
@@ -705,6 +711,7 @@ nativeAudio?.addEventListener('needNext', (ev: Event) => {
   if (detail?.ahead === 0 && detail?.urgent) {
     // 即将播完但原生侧队列为空：清掉可能失步的本地预加载记录，立刻重新拉取
     prefetchedQueue = []
+    lastPrefetched = null
     void prefetchNext(true)
     return
   }
@@ -717,11 +724,27 @@ nativeAudio?.addEventListener('needNext', (ev: Event) => {
   if (!prefetchRunning) void prefetchNext(true)
 })
 
-nativeAudio?.addEventListener('advanced', (ev: Event) => {
-  const detail = (ev as CustomEvent).detail
+let pendingAdvanced: any = null
+const handleNativeAdvanced = (detail: any) => {
+  if (!nativeAudio) return
   const url = detail?.url
   const detailLoadId = detail?.loadId
   const detailSongId = detail?.songId
+
+  // 刚切到单曲循环但原生已切走：不采纳下一首，立即保活暂停错歌并由 next(true) 重播当前曲
+  if (settings.playMode == 'single') {
+    clearPrefetch(false)
+    if (player.song && player.queue.length) {
+      flushWallListened()
+      nativeAudio.prepareSwitch()
+      updateMediaSession()
+      settleStats(false, true)
+      void next(true)
+    } else {
+      stop()
+    }
+    return
+  }
 
   let pf: PrefetchItem | null = null
   const matchPos = prefetchedQueue.findIndex(p =>
@@ -732,7 +755,7 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
   if (matchPos > -1) {
     pf = prefetchedQueue[matchPos]
     prefetchedQueue = prefetchedQueue.slice(matchPos + 1)
-  } else if (lastPrefetched && ((!detailLoadId || lastPrefetched.loadId == detailLoadId) || (url && lastPrefetched.info?.url == url) || (detailSongId && lastPrefetched.song?.id == detailSongId))) {
+  } else if (lastPrefetched && ((detailLoadId && lastPrefetched.loadId == detailLoadId) || (url && lastPrefetched.info?.url == url) || (detailSongId && lastPrefetched.song?.id == detailSongId))) {
     pf = lastPrefetched
     prefetchedQueue = []
   } else if (detailSongId) {
@@ -743,19 +766,27 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
       prefetchedQueue = []
     }
   }
-  if (!pf) {
-    // 预加载刚被失效时原生已切走（切到的那首对不上当前队列）：上一首已经放完，按队列正常前进到下一首，
-    // 由 loadSong 把原生层换成正确的歌；不能重新加载 player.song，那是刚放完的那首，会从头重放
-    if (player.song) {
+  const nextIdx = pf
+    ? (player.queue[pf.index]?.id == pf.song.id
+        ? pf.index
+        : player.queue.findIndex(s => s.id == pf!.song.id))
+    : -1
+  if (!pf || nextIdx < 0) {
+    // 预加载刚被失效或该曲已从队列移除时原生已切走：上一首已经放完，立刻保活暂停错歌并按队列正常前进到下一首；
+    // 绝不采纳不在队列中的歌，也不能重新加载刚放完的 player.song
+    clearPrefetch(false)
+    if (player.song && player.queue.length) {
+      flushWallListened()
+      nativeAudio.prepareSwitch()
+      updateMediaSession()
       settleStats(false, true)
       void next(true)
-    } else stop()
+    } else {
+      stop()
+    }
     return
   }
   lastPrefetched = prefetchedQueue[0] ?? null
-  const nextIdx = player.queue[pf.index]?.id == pf.song.id
-    ? pf.index
-    : player.queue.findIndex(s => s.id == pf!.song.id)
   settleStats(false, true)
   if (settings.playMode == 'shuffle' && !player.radio && player.index > -1) shuffleHistory.push(player.index)
   // 和 loadSong 一样更新状态，但不再请求链接、也不动播放器（原生层已经在放了）
@@ -769,6 +800,8 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
   playingSince = Date.now()
   lastTick = 0
   errorRetries = 0
+  player.playing = true
+  player.loading = false
   player.index = nextIdx
   player.song = pf.song
   player.info = pf.info
@@ -799,6 +832,15 @@ nativeAudio?.addEventListener('advanced', (ev: Event) => {
     void extendQueue().then(ok => { if (ok && prefetchedQueue.length < PREFETCH_AHEAD) void prefetchNext(true) })
   }
   void prefetchNext(true)
+}
+
+nativeAudio?.addEventListener('advanced', (ev: Event) => {
+  const detail = (ev as CustomEvent).detail
+  if (!playerInited) {
+    pendingAdvanced = detail
+    return
+  }
+  handleNativeAdvanced(detail)
 })
 // 队列、播放模式、电台模式变了：重新预加载
 watch(
@@ -1082,9 +1124,15 @@ export const next = async(auto = false, afterFail = false) => {
       }
     }
     if (settings.playMode == 'order' && auto && !player.radio) {
-      // 顺序播放到头：停在最后一首
-      audio.pause()
+      // 顺序播放到头：停在最后一首（若此前因原生错歌已 prepareSwitch 清空了 _src，则释放过渡锁并归零进度，避免复播错歌）
+      if (nativeAudio && !audio.src) {
+        nativeAudio.cancelSwitch()
+        player.time = 0
+      } else {
+        audio.pause()
+      }
       player.playing = false
+      updateMediaSession()
       syncState()
       return
     }
@@ -1622,7 +1670,7 @@ export const initPlayer = async() => {
   playerInited = true
 
   // 手机版：渲染进程重建时，原生播放器可能已经在播（且 sync 可能早于 initPlayer 到达）——在这里补对齐并立刻恢复预加载
-  const applyNativeSync = (s: NonNullable<NativeAudio['lastSync']>) => {
+  const applyNativeSync = (s: NonNullable<NativeAudio['lastSync']>, prefetch = true) => {
     if (!s.playing) return
     if (s.songId && player.song?.id != s.songId) {
       const idx = player.queue.findIndex(x => x.id == s.songId)
@@ -1644,14 +1692,18 @@ export const initPlayer = async() => {
     if (playingSince == 0) playingSince = Date.now()
     updateMediaSession()
     syncState()
-    void prefetchNext(true)
+    if (prefetch) void prefetchNext(true)
   }
   if (nativeAudio) {
     nativeAudio.addEventListener('sync', (ev: Event) => {
       const detail = (ev as CustomEvent).detail
       if (detail) applyNativeSync(detail)
     })
-    if (nativeAudio.lastSync) applyNativeSync(nativeAudio.lastSync)
+    const queuedAdv = pendingAdvanced
+    pendingAdvanced = null
+    const hasNewerAdv = !!queuedAdv && (!nativeAudio.lastSync || (queuedAdv.loadId ?? 0) > nativeAudio.lastSync.loadId)
+    if (nativeAudio.lastSync) applyNativeSync(nativeAudio.lastSync, !hasNewerAdv)
+    if (hasNewerAdv) handleNativeAdvanced(queuedAdv)
   }
 
   watch(() => [player.queue.length, player.index, player.song?.id, player.radio, player.radioMode], saveQueue)

@@ -28,6 +28,7 @@ export class NativeAudio extends EventTarget {
   private buffering = false
   private loadId = 0
   private seq = 0
+  private switching = false
   private playWaiters: Array<{ resolve: () => void, reject: (e: any) => void, timer: any }> = []
 
   constructor(bridge: Bridge) {
@@ -56,6 +57,7 @@ export class NativeAudio extends EventTarget {
     if (!e) return
     if (e.type == 'sync') {
       if (this.seq == 0 && e.loadId > 0) {
+        this.switching = false
         this.loadId = e.loadId
         this.seq = e.loadId
         if (e.url) this._src = e.url
@@ -96,13 +98,19 @@ export class NativeAudio extends EventTarget {
       return
     }
     if (e.type == 'advanced') {
+      // JS 已发起切歌/停播过渡态，或该 advanced 的 loadId 不晚于当前 loadId：说明是切歌前在途的过期事件，直接丢弃
+      const advId = typeof e.loadId == 'number' ? e.loadId : 0
+      if (this.switching || (advId > 0 && advId <= this.loadId)) return
       // 原生层已经接着放预加载的下一首
-      this.loadId = e.loadId
-      this.seq = Math.max(this.seq, e.loadId ?? 0)
+      if (advId > 0) {
+        this.loadId = advId
+        this.seq = Math.max(this.seq, advId)
+      }
       this._src = e.url ?? this._src
       this._dur = NaN
       this.pos = 0
       this.posAt = performance.now()
+      this._paused = false
       this.buffering = false
       this.error = null
       this.dispatchEvent(new CustomEvent('advanced', { detail: e }))
@@ -176,6 +184,7 @@ export class NativeAudio extends EventTarget {
     this.posAt = performance.now()
     this._paused = true
     this.buffering = !!this._src
+    this.switching = !this._src
     this.rejectPlayWaiters()
     this.loadId = ++this.seq
     if (!this._src) {
@@ -187,6 +196,7 @@ export class NativeAudio extends EventTarget {
   removeAttribute(name: string) {
     if (name == 'src') {
       this._src = ''
+      this.switching = true
       this.loadId = ++this.seq
       this._dur = NaN
       this.pos = 0
@@ -203,6 +213,7 @@ export class NativeAudio extends EventTarget {
       this.buffering = false
       return
     }
+    this.switching = false
     this.error = null
     this._dur = NaN
     this.pos = 0
@@ -263,6 +274,7 @@ export class NativeAudio extends EventTarget {
   /** 切歌 / 换源 / 重试期间调用：暂停旧音频但保留原生队列、前台服务与唤醒锁，避免 Android 15/16 AudioHardening 拦截焦点 */
   prepareSwitch() {
     this._src = ''
+    this.switching = true
     this.error = null
     this._dur = NaN
     this.pos = 0
@@ -282,6 +294,7 @@ export class NativeAudio extends EventTarget {
     this.bridge.cmd('pause')
   }
 
+  get currentLoadId(): number { return this.loadId }
   allocLoadId(): number { return ++this.seq }
 
   /** 预加载下一首（兼容单首接口） */

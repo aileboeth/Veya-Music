@@ -110,9 +110,11 @@ export interface DislikeResult {
   singer?: string
 }
 
-const stripPop = (song: any) => {
-  if (!song || !('_pop' in song)) return song
-  const { _pop, ...rest } = song
+const SONG_META_KEYS = ['_reason', '_playedAt', '_rec', '_revisit', '_bucketId', '_bucketIds', '_comfort', '_channel', '_seedKey', '_playlistId', '_pop'] as const
+const stripSongMeta = (song: any) => {
+  if (!song || typeof song != 'object' || !SONG_META_KEYS.some(k => k in song)) return song
+  const rest = { ...song }
+  for (const k of SONG_META_KEYS) delete rest[k]
   return rest
 }
 
@@ -363,7 +365,9 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
 
   const stats = getStats()
   const now = Date.now()
-  const cleanSong = stripPop(song)
+  // 必须在修改 stats.songs[song.id] 之前触发冷回填，否则首次播放会被 loadPlayDays() 计一次、bumpPlayDay() 再计一次
+  const pendingPlayDays = type === 'play' ? loadPlayDays() : null
+  const cleanSong = stripSongMeta(song)
   const st = stats.songs[song.id] ??= { s: cleanSong, plays: 0, done: 0, skips: 0, last: 0, first: now }
   st.s = cleanSong
 
@@ -380,7 +384,7 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
     stats.recent = stats.recent.filter(r => r.id !== song.id)
     stats.recent.unshift({ id: song.id, t: now })
     if (stats.recent.length > 300) stats.recent.length = 300
-    bumpPlayDay(now)
+    bumpPlayDay(now, pendingPlayDays!)
   } else if (type === 'done') {
     st.last = now
     st.done++
@@ -406,6 +410,8 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
 
 // ---------- 听歌趋势：每天听了多少首（本机记录，不参与同步） ----------
 interface PlayDays { days: Record<string, number>, since: string }
+const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/
+const isValidTs = (t: any): t is number => typeof t === 'number' && Number.isFinite(t) && t > 946684800_000 && t < 4102444800_000
 const dayKey = (t: number) => {
   const d = new Date(t)
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
@@ -413,21 +419,26 @@ const dayKey = (t: number) => {
 /** 第一次用到时从每首歌「第一次 / 最近一次」播放的日子粗略补出以前的趋势（以前没有按天记录） */
 const loadPlayDays = (): PlayDays => {
   const saved = load<PlayDays | null>('playDays', null)
-  if (saved?.days && saved.since) return saved
+  if (saved && saved.days && typeof saved.days == 'object' && typeof saved.since == 'string') return saved
   const days: Record<string, number> = {}
   for (const st of Object.values(getStats().songs)) {
-    if (!st) continue
-    if (st.first) days[dayKey(st.first)] = (days[dayKey(st.first)] ?? 0) + 1
-    if (st.last && dayKey(st.last) != dayKey(st.first)) days[dayKey(st.last)] = (days[dayKey(st.last)] ?? 0) + 1
+    if (!st || !(st.plays > 0)) continue
+    const fk = isValidTs(st.first) ? dayKey(st.first) : ''
+    const lk = isValidTs(st.last) ? dayKey(st.last) : ''
+    if (fk) days[fk] = (days[fk] ?? 0) + 1
+    if (lk && lk != fk) days[lk] = (days[lk] ?? 0) + 1
   }
+  if (!Object.keys(days).length) return { days, since: '' }
   const pd = { days, since: dayKey(Date.now()) }
   save('playDays', pd)
   return pd
 }
-const bumpPlayDay = (now: number) => {
-  const pd = loadPlayDays()
+const bumpPlayDay = (now: number, existing?: PlayDays) => {
+  if (!isValidTs(now)) return
+  const pd = existing ?? loadPlayDays()
   const k = dayKey(now)
   pd.days[k] = (pd.days[k] ?? 0) + 1
+  for (const key of Object.keys(pd.days)) if (!DAY_KEY_RE.test(key)) delete pd.days[key]
   const keys = Object.keys(pd.days)
   if (keys.length > 400) for (const old of keys.sort().slice(0, keys.length - 400)) delete pd.days[old]
   save('playDays', pd)
@@ -435,19 +446,22 @@ const bumpPlayDay = (now: number) => {
 /** 最近 n 天每天的播放次数（从早到晚）；estimatedBefore 之前的日子是估算出来的 */
 export const playTrend = (n = 60) => {
   const pd = loadPlayDays()
+  const rawN = Math.floor(Number(n))
+  const count = Math.max(7, Math.min(370, Number.isFinite(rawN) ? rawN : 60))
   const out: Array<{ date: string, plays: number }> = []
   const today = new Date()
   today.setHours(12, 0, 0, 0)
-  for (let i = Math.max(7, Math.min(370, n)) - 1; i >= 0; i--) {
+  for (let i = count - 1; i >= 0; i--) {
     const k = dayKey(today.getTime() - i * 86400_000)
     out.push({ date: k, plays: pd.days[k] ?? 0 })
   }
-  return { days: out, estimatedBefore: pd.since }
+  const hasEstimated = !!pd.since && out.some(d => d.date < pd.since && d.plays > 0)
+  return { days: out, estimatedBefore: hasEstimated ? pd.since : '' }
 }
 
 export const recentSongs = () => {
   const stats = mergedStats()
-  return stats.recent.map(r => stats.songs[r.id] && { ...stats.songs[r.id].s, _playedAt: r.t }).filter(Boolean)
+  return stats.recent.map(r => stats.songs[r.id] && { ...stripSongMeta(stats.songs[r.id].s), _playedAt: r.t }).filter(Boolean)
 }
 
 /** 每首歌听了几次、最近一次什么时候（所有设备合计）：我的歌单按「听得最多 / 最近听过」排序用 */
@@ -461,7 +475,7 @@ let tasteMemCache: TasteFingerprint | null = null
 
 export const clearStats = () => {
   save('stats', { songs: {}, recent: [] }, true)
-  save('playDays', { days: {}, since: dayKey(Date.now()) }, true)
+  save('playDays', { days: {}, since: '' }, true)
   save('statsRemote', {}, true)
   save('daily', null, true)
   save('recMemory', emptyRecMemory(), true)
@@ -660,7 +674,7 @@ export const buildProfile = (): UserProfile => {
   // 聚合播放统计（按 nameKey 合并不同平台的同一首歌）
   for (const [id, st] of Object.entries(stats.songs)) {
     if (!st?.s) continue
-    const entry = ensureEntry(st.s)
+    const entry = ensureEntry(stripSongMeta(st.s))
     if (!entry) continue
     entry.ids.add(id)
     entry.plays += st.plays ?? 0
@@ -1253,7 +1267,7 @@ export const comfortStream = (opts: StreamOptions = {}): StreamResult => {
     chosen = chosen.concat(arrangeWithArtistSpacing(fallback, need, 4))
   }
 
-  const songs = chosen.map(c => ({ ...stripPop(c.song), _comfort: 1, _reason: c.reason }))
+  const songs = chosen.map(c => ({ ...stripSongMeta(c.song), _comfort: 1, _reason: c.reason }))
   return { mode: 'comfort', songs, poolSize: pool.length }
 }
 
@@ -1297,7 +1311,7 @@ const pickForgottenFavorites = (
     const artist = cleanSingerName(mainSinger(item.song))
     if (artist && usedArtists.has(artist)) continue
     if (artist) usedArtists.add(artist)
-    out.push({ ...stripPop(item.song), _rec: 1, _revisit: 1, _reason: item.reason })
+    out.push({ ...stripSongMeta(item.song), _rec: 1, _revisit: 1, _reason: item.reason })
     if (out.length >= wantCount) break
   }
   return out
@@ -1369,7 +1383,7 @@ const coldStartRecommend = async(
     if (meta) for (const b of mapTxMetaToBuckets(meta)) bSet.add(b)
     const lang = detectSongLanguage(s)
     if (lang) bSet.add(lang)
-    out.push({ ...stripPop(s), _rec: 1, _reason: '精选推荐', _channel: 'tag', _bucketIds: pickTopBucketIds(bSet, 4) })
+    out.push({ ...stripSongMeta(s), _rec: 1, _reason: '精选推荐', _channel: 'tag', _bucketIds: pickTopBucketIds(bSet, 4) })
     if (out.length >= count) break
   }
   return out
@@ -2015,7 +2029,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   // 最终按歌手间距整理新歌顺序，附带隐式血统元数据（剥离 _pop）
   const arrangedNew = arrangeWithArtistSpacing(pickedNew, newTarget, 4)
     .map(item => ({
-      ...stripPop(item.song),
+      ...stripSongMeta(item.song),
       _rec: 1,
       _reason: item.reason,
       _channel: item.channel,
@@ -2194,7 +2208,7 @@ export const exploreStream = async(opts: StreamOptions = {}): Promise<StreamResu
           const lang = detectSongLanguage(s)
           if (lang) bSet.add(lang)
           songs.push({
-            ...stripPop(s),
+            ...stripSongMeta(s),
             _rec: 1,
             _bucketId: bucket.id,
             _channel: 'tag',
@@ -2297,16 +2311,16 @@ export const similarSongs = async(song: any): Promise<any[]> => {
       merged.set(k, s)
     }
   }
-  if (merged.size >= 5) return [...merged.values()].map(stripPop)
+  if (merged.size >= 5) return [...merged.values()].map(stripSongMeta)
   const singer = mainSinger(song)
-  if (!singer) return [...merged.values()].map(stripPop)
+  if (!singer) return [...merged.values()].map(stripSongMeta)
   const artistList = await artistTopSongs(singer, profile.preferredSources).catch(() => [])
   for (const s of artistList) {
     const k = nameKey(s)
     if (!k || k === seedKey || merged.has(k)) continue
     merged.set(k, s)
   }
-  return [...merged.values()].map(stripPop)
+  return [...merged.values()].map(stripSongMeta)
 }
 
 // ---------- 口味摘要（供前端 UI 展示，秒返） ----------

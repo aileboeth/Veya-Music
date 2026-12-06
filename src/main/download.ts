@@ -27,9 +27,21 @@ let running = 0
 const MAX_RUNNING = 3
 let notifyTimer: ReturnType<typeof setTimeout> | null = null
 
+const SONG_META_KEYS = ['_reason', '_playedAt', '_rec', '_revisit', '_bucketId', '_bucketIds', '_comfort', '_channel', '_seedKey', '_playlistId', '_pop'] as const
+const stripSongMeta = (song: any) => {
+  if (!song || typeof song != 'object' || !SONG_META_KEYS.some(k => k in song)) return song
+  const rest = { ...song }
+  for (const k of SONG_META_KEYS) delete rest[k]
+  return rest
+}
+
 export const initDownload = (onUpdate: (tasks: DownloadTask[]) => void) => {
   notify = onUpdate
-  tasks = load<DownloadTask[]>('downloads', []).map(t => (t.status == 'running' || t.status == 'waiting') ? { ...t, status: 'error', message: '上次未完成' } : t)
+  tasks = load<DownloadTask[]>('downloads', []).map(t => {
+    const cleanSong = stripSongMeta(t.song)
+    const base = cleanSong !== t.song ? { ...t, song: cleanSong } : t
+    return (base.status == 'running' || base.status == 'waiting') ? { ...base, status: 'error', message: '上次未完成' } : base
+  })
 }
 
 const emit = (immediate = false) => {
@@ -161,7 +173,9 @@ const pump = () => {
 }
 
 export const addTasks = (songs: any[], quality: string) => {
-  for (const song of songs) {
+  for (const rawSong of songs) {
+    const song = stripSongMeta(rawSong)
+    if (!song?.id) continue
     if (tasks.some(t => t.song.id == song.id && (t.status == 'waiting' || t.status == 'running'))) continue
     tasks = tasks.filter(t => !(t.song.id == song.id && t.status != 'done'))
     tasks.unshift({ id: `${song.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, song, quality, status: 'waiting', progress: 0, total: 0, downloaded: 0, filePath: '', message: '', time: Date.now() })
