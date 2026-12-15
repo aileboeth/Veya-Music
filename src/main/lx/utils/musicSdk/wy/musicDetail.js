@@ -68,6 +68,7 @@ export default {
           types,
           _types,
           typeUrl: {},
+          ...(Number(item.pop) > 0 ? { _pop: Number(item.pop) } : {}),
         })
       } else {
         list.push({
@@ -84,6 +85,7 @@ export default {
           types,
           _types,
           typeUrl: {},
+          ...(Number(item.pop) > 0 ? { _pop: Number(item.pop) } : {}),
         })
       }
     })

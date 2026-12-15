@@ -94,25 +94,61 @@ export const NOISE_TAG_RE = /短视频|抖快|抖音|快手|网络歌曲|网络�
 
 export const isNoiseTag = (text: any): boolean => NOISE_TAG_RE.test(String(text ?? ''))
 
-/** 曲目标题噪音：Live / 伴奏 / DJ / Remix / 翻唱 / 铃声 / 试听 */
+/** 歌单级硬噪音标签（不拦截「网络歌曲 / 网络热歌」，避免误杀网易云大量正常华语流行歌单） */
+export const HARD_PLAYLIST_NOISE_TAG_RE = /短视频|抖快|抖音|快手|DJ|热碟|慢摇|串烧|广场舞|喊麦|儿歌|儿童|少儿|宝宝|佛乐|佛经|有声|评书|相声|彩铃|KTV|胎教|助眠白噪音|白噪音|土嗨|鬼畜|社会摇/i
+
+export const isHardPlaylistNoiseTag = (text: any): boolean => HARD_PLAYLIST_NOISE_TAG_RE.test(String(text ?? ''))
+
+/** 曲目标题噪音：Live / 伴奏 / DJ / Remix / Mashup / 翻唱 / 串烧 / 整活段子 / 铃声 / 试听 */
 export const LIVE_TITLE_RE = /(?:[(（[【]\s*(?:live|现场|演唱会|音乐节|unplugged|声生不息|我是歌手|天赐的声音|跨年|巡演)[^)）\]】]*[)）\]】]|\blive\b|现场版)/i
 export const INSTRUMENTAL_TITLE_RE = /(?:伴奏|纯音乐版|消音|卡拉\s*OK|instrumental|karaoke|off\s*vocal|backing\s*track|铃声|试听|片段|和声伴奏)/i
-export const REMIX_COVER_TITLE_RE = /(?:[(（[【]\s*(?:dj|remix|翻唱|翻自|原唱|cover|加速|降调|0\.8x|0\.9x|1\.2x|sped\s*up|slowed|reverb|串烧|热播版|抖音版|烟嗓版|女生版|男生版|戏腔版)[^)）\]】]*[)）\]】]|\bdj版\b|\bdj\s*remix\b|翻唱|\bcover\b|加速版|降调版)/i
+export const REMIX_COVER_TITLE_RE = /(?:[(（[【][^)）\]】]*?(?:(?:\b|\d)dj(?:\b|\d|mix)|remix|mashup|bootleg|\brework\b|\bvip\s*mix\b|\bclub\s*mix\b|\bextended\s*mix\b|\b(?:haocore|hardcore)\s*mix\b|\bhardstyle\b|翻唱|翻自|原唱|\bcover\b|加速|降调|0\.8x|0\.9x|1\.2x|\bsped\s*up\b|\bslowed\b|\breverb\b|串烧|连唱|组曲|网友改编|改编版|热播版|抖音版|烟嗓版|女生版|男生版|戏腔版)[^)）\]】]*[)）\]】]|\bdj版|\bdj\s*remix\b|\bmashup\b|\bremix\b|翻唱|\bcover\b|加速版|降调版|串烧|网友改编)/i
+export const NON_MUSIC_TITLE_RE = /发明人[:：]|发明项目[:：]|小品|相声|评书|脱口秀|广播剧|有声书|朗诵|鬼畜/i
+
+const isMashupConcatTitle = (title: string): boolean => {
+  if (!title.includes('+')) return false
+  const parts = title.split(/\s*\+\s*/).map(p => p.trim())
+  return parts.length >= 3 && parts.every(p => p.length >= 2)
+}
 
 export const isNoisyTitle = (
   title: any,
   opts: { allowLive?: boolean, allowInstrumental?: boolean } = {},
 ): boolean => {
-  const s = String(title ?? '')
+  const s = String(title ?? '').trim()
   if (!s) return true
   if (REMIX_COVER_TITLE_RE.test(s)) return true
+  if (NON_MUSIC_TITLE_RE.test(s)) return true
+  if (s.includes('。') && s.length > 10) return true
+  if (isMashupConcatTitle(s)) return true
   if (!opts.allowInstrumental && INSTRUMENTAL_TITLE_RE.test(s)) return true
   if (!opts.allowLive && LIVE_TITLE_RE.test(s)) return true
   return false
 }
 
-/** 歌单搜索做协同过滤时，避开单歌手「全集/大全/合集」歌单，以免退化为同歌手 */
-export const SINGLE_ARTIST_DUMP_RE = /(?:全集|大全|所有歌曲|合集|歌曲全收录|完整收录|精选\d+首|个人全记录)/i
+/** 噪音歌手：中文 DJ 改混音账号（避免误伤 DJ Snake 等欧美正规制作人）及工作室/群星/伴奏/翻唱账号 */
+export const NOISY_SINGER_RE = /(?:(?:^|[\s、&/，,;；|])dj[\s._-]*[\u4e00-\u9fff]|[\u4e00-\u9fff]dj(?:$|[\s、&/，,;；|])|影音工作室|文化传媒|音乐工作室|伴奏|翻唱|华语群星|群星|网络歌手)/i
+
+export const isNoisySinger = (singer: any): boolean => NOISY_SINGER_RE.test(String(singer ?? ''))
+
+/** 大合唱 / 群星晚会歌曲判定（歌手数 >= maxSingers，默认 5） */
+export const isMegaChorus = (song: any, maxSingers = 5): boolean =>
+  singersOf(song?.singer).length >= maxSingers
+
+/** 组合曲目级噪音过滤（标题 + 歌手 + 多人群星大合唱） */
+export const isNoisySong = (
+  song: any,
+  opts: { allowLive?: boolean, allowInstrumental?: boolean, maxSingers?: number } = {},
+): boolean => {
+  if (!song?.name) return true
+  if (isNoisyTitle(song.name, opts)) return true
+  if (isNoisySinger(song.singer)) return true
+  if (isMegaChorus(song, opts.maxSingers ?? 5)) return true
+  return false
+}
+
+/** 歌单搜索做协同过滤时，避开单歌手「全集/大全/合集/演唱会」歌单，以免退化为同歌手 */
+export const SINGLE_ARTIST_DUMP_RE = /(?:全集|大全|所有歌曲|合集|歌曲全收录|完整收录|精选\d+首|个人全记录|演唱会|巡回演唱会|世界巡回|巡演歌单|歌友会|专场歌单)/i
 export const isSingleArtistDump = (playlistName: any): boolean => SINGLE_ARTIST_DUMP_RE.test(String(playlistName ?? ''))
 
 // ---------- 3 维正交风格地图（Language × Genre × Era） ----------
@@ -530,7 +566,7 @@ export const TAXONOMY_BUCKETS: TaxonomyBucket[] = [
     exploreLabel: '探索年代 · 00年代',
     explorable: true,
     keywords: ['00后', '00年代', '千禧年', '2000s'],
-    wyTags: ['00后'],
+    wyTags: ['怀旧'],
     txTags: ['144'],
     kgTags: ['571'],
     kwTags: ['640-10000'],

@@ -11,12 +11,13 @@ import { decodeName, formatPlayTime, sizeFormate } from './lx/utils/index'
 import {
   cleanSingerName,
   cleanTitle,
-  isNoiseTag,
+  isHardPlaylistNoiseTag,
+  isNoisySinger,
+  isNoisySong,
   isNoisyTitle,
   isSingleArtistDump,
   mainSinger,
   nameKey,
-  singersOf,
   singersOverlap,
   titleSimilarity,
   type TaxonomyBucket,
@@ -288,6 +289,7 @@ const simTxCache = new BoundedCache<any[]>(800, 12 * HOUR)
 const simWyCache = new BoundedCache<any[]>(800, 12 * HOUR)
 const simiPlCache = new BoundedCache<WyPlaylistSummary[]>(800, 24 * HOUR)
 const wyPlTrackCache = new BoundedCache<any[]>(250, 24 * HOUR)
+const wyPlIdsCache = new BoundedCache<number[]>(250, 24 * HOUR)
 const wyHqCache = new BoundedCache<WyPlaylistSummary[]>(150, 24 * HOUR)
 const artistTopCache = new BoundedCache<any[]>(400, 24 * HOUR)
 const bucketCache = new BoundedCache<any[]>(120, 6 * HOUR)
@@ -331,20 +333,29 @@ const sanitizeTxTracks = (tracks: any[]) =>
       },
     }))
 
-export const txSimilar = async(
-  song: any,
+export const txSimilarById = async(
+  txSongId: number,
   onMeta?: (key: string, meta: TxTrackMeta) => void,
 ): Promise<any[]> => {
   try {
-    const txSongId = await toTxSongId(song)
-    if (!txSongId) return []
-    const cacheKey = String(txSongId)
+    const id = Number(txSongId)
+    if (!Number.isFinite(id) || id <= 0) return []
+    const cacheKey = String(id)
     const hit = simTxCache.get(cacheKey)
-    if (hit) return hit
+    if (hit) {
+      if (onMeta) {
+        for (const s of hit) {
+          const mk = nameKey(s)
+          const meta = mk ? txMetaMap.get(mk) : undefined
+          if (mk && meta) onMeta(mk, meta)
+        }
+      }
+      return hit
+    }
 
     const body = await httpPostJson('https://u.y.qq.com/cgi-bin/musicu.fcg', {
       comm: { ct: 24, cv: 0, format: 'json' },
-      req: { module: 'music.recommend.TrackRelationServer', method: 'GetSimilarSongs', param: { songid: txSongId } },
+      req: { module: 'music.recommend.TrackRelationServer', method: 'GetSimilarSongs', param: { songid: id } },
     }, { Referer: 'https://y.qq.com/' }, 12_000)
 
     const rawTracks = (body?.req?.data?.vecSong ?? [])
@@ -358,6 +369,7 @@ export const txSimilar = async(
     for (let i = 0; i < safeTracks.length; i++) {
       const raw = safeTracks[i]
       const normed = list.find(s => s.songmid === raw.mid)
+      if (normed && raw.id && !normed.songId) normed.songId = raw.id
       const mk = normed ? nameKey(normed) : ''
       const meta: TxTrackMeta = {
         language: typeof raw.language === 'number' ? raw.language : undefined,
@@ -374,6 +386,19 @@ export const txSimilar = async(
 
     simTxCache.set(cacheKey, list)
     return list
+  } catch {
+    return []
+  }
+}
+
+export const txSimilar = async(
+  song: any,
+  onMeta?: (key: string, meta: TxTrackMeta) => void,
+): Promise<any[]> => {
+  try {
+    const txSongId = await toTxSongId(song)
+    if (!txSongId) return []
+    return await txSimilarById(txSongId, onMeta)
   } catch {
     return []
   }
@@ -504,19 +529,33 @@ export const wySimiPlaylists = async(song: any): Promise<WyPlaylistSummary[]> =>
   }
 }
 
-export const fetchWyPlaylistTracks = async(id: string | number, cap = 100): Promise<any[]> => {
+export const fetchWyPlaylistTracks = async(id: string | number, cap = 80, offset = 0): Promise<any[]> => {
   const sid = String(id ?? '').trim()
   if (!sid) return []
-  const cacheKey = `${sid}_${cap}`
+  const safeCap = Math.max(1, Math.min(1000, Math.floor(Number(cap) || 80)))
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0))
+  const cacheKey = `${sid}_${safeCap}_${safeOffset}`
   const hit = wyPlTrackCache.get(cacheKey)
   if (hit) return hit
 
   try {
+    const cachedIds = safeOffset > 0 ? wyPlIdsCache.get(sid) : undefined
+    if (cachedIds && cachedIds.length > safeCap) {
+      const start = Math.min(safeOffset, Math.max(0, cachedIds.length - safeCap))
+      const ids = cachedIds.slice(start, start + safeCap)
+      if (!ids.length) return []
+      const detail: any = await wyLimit(() => withTimeout(wyMusicDetail.getList(ids), 8000))
+      const list = normSongs(detail?.list ?? [])
+      if (list.length) wyPlTrackCache.set(cacheKey, list)
+      return list
+    }
+
     const body = await wyLimit(() =>
-      httpPostForm('https://music.163.com/weapi/v3/playlist/detail', weapi({ id: Number(sid) || sid, n: Math.min(cap, 1000), s: 8 }), WY_HEADERS, 8000),
+      httpPostForm('https://music.163.com/weapi/v3/playlist/detail', weapi({ id: Number(sid) || sid, n: Math.min(safeCap, 1000), s: 8 }), WY_HEADERS, 8000),
     )
     if (!body || body.code !== 200 || !body.playlist) return []
     const trackIds = (body.playlist.trackIds ?? []).map((t: any) => t?.id).filter(Boolean)
+    if (trackIds.length) wyPlIdsCache.set(sid, trackIds)
     const tracks = body.playlist.tracks ?? []
     const privileges = body.privileges ?? []
     const popByMid = new Map<string, number>()
@@ -526,10 +565,18 @@ export const fetchWyPlaylistTracks = async(id: string | number, cap = 100): Prom
     }
 
     let list: any[]
-    if (tracks.length >= Math.min(cap, trackIds.length) && privileges.length >= tracks.length) {
-      list = normSongs(rawSdk.wy.songList.filterListDetail({ playlist: { tracks: tracks.slice(0, cap) }, privileges }))
+    if (safeOffset > 0 && trackIds.length > safeCap) {
+      const start = Math.min(safeOffset, Math.max(0, trackIds.length - safeCap))
+      const ids = trackIds.slice(start, start + safeCap)
+      if (!ids.length) list = []
+      else {
+        const detail: any = await wyLimit(() => withTimeout(wyMusicDetail.getList(ids), 8000))
+        list = normSongs(detail?.list ?? [])
+      }
+    } else if (tracks.length > 0 && tracks.length >= Math.min(safeCap, trackIds.length) && privileges.length >= tracks.length) {
+      list = normSongs(rawSdk.wy.songList.filterListDetail({ playlist: { tracks: tracks.slice(0, safeCap) }, privileges }))
     } else {
-      const ids = trackIds.slice(0, cap)
+      const ids = trackIds.slice(0, safeCap)
       if (!ids.length) list = []
       else {
         const detail: any = await wyLimit(() => withTimeout(wyMusicDetail.getList(ids), 8000))
@@ -538,11 +585,13 @@ export const fetchWyPlaylistTracks = async(id: string | number, cap = 100): Prom
     }
     if (popByMid.size) {
       for (const s of list) {
-        const pop = popByMid.get(String(s.songmid))
-        if (pop) s._pop = pop
+        if (!(Number(s._pop) > 0)) {
+          const pop = popByMid.get(String(s.songmid))
+          if (pop) s._pop = pop
+        }
       }
     }
-    wyPlTrackCache.set(cacheKey, list)
+    if (list.length) wyPlTrackCache.set(cacheKey, list)
     return list
   } catch {
     return []
@@ -563,7 +612,7 @@ export const wyHighQuality = async(cat: string, limit = 15): Promise<WyPlaylistS
     )
     if (!body || body.code !== 200) return []
     const lists: WyPlaylistSummary[] = (body.playlists ?? [])
-      .filter((p: any) => p?.id && !isNoiseTag(p.name) && !(Array.isArray(p.tags) && p.tags.some(isNoiseTag)))
+      .filter((p: any) => p?.id && !isHardPlaylistNoiseTag(p.name) && !(Array.isArray(p.tags) && p.tags.some(isHardPlaylistNoiseTag)))
       .map((p: any) => ({
         id: String(p.id),
         name: String(p.name ?? ''),
@@ -621,7 +670,7 @@ const formatKwArtistSongs = (rawList: any[]): any[] => {
   return normSongs(out)
 }
 
-const kwArtistTopSongs = async(artistName: string): Promise<any[]> => {
+const kwArtistTopSongs = async(artistName: string, limit = 20): Promise<any[]> => {
   const q = encodeURIComponent(artistName)
   const raw1 = await httpGetText(`http://search.kuwo.cn/r.s?all=${q}&ft=artist&itemset=web_2013&client=kt&pn=0&rn=5&rformat=json&encoding=utf8`, {}, 6000)
   const parsed1 = parseKwLooseJson(raw1)
@@ -632,7 +681,8 @@ const kwArtistTopSongs = async(artistName: string): Promise<any[]> => {
   const artistId = match?.ARTISTID
   if (!artistId) return []
 
-  const raw2 = await httpGetText(`http://search.kuwo.cn/r.s?stype=artist2music&artistid=${encodeURIComponent(String(artistId))}&pn=0&rn=45&rformat=json&encoding=utf8&show_copyright_off=1`, {}, 6500)
+  const rn = limit <= 20 ? 28 : Math.min(50, limit + 12)
+  const raw2 = await httpGetText(`http://search.kuwo.cn/r.s?stype=artist2music&artistid=${encodeURIComponent(String(artistId))}&pn=0&rn=${rn}&rformat=json&encoding=utf8&show_copyright_off=1`, {}, 6500)
   const parsed2 = parseKwLooseJson(raw2)
   return formatKwArtistSongs(parsed2?.musiclist ?? [])
 }
@@ -657,10 +707,14 @@ const wyArtistTopSongs = async(artistName: string): Promise<any[]> => {
     httpPostForm('https://music.163.com/weapi/artist/top/song', weapi({ id: match.id }), WY_HEADERS, 7000),
   )
   if (!topBody || topBody.code !== 200) return []
-  return formatWyRawSongs(topBody.songs ?? [])
+  const songs = formatWyRawSongs(topBody.songs ?? [])
+  if (songs.some(s => Number(s._pop) > 0)) {
+    songs.sort((a, b) => (Number(b._pop) || 0) - (Number(a._pop) || 0))
+  }
+  return songs
 }
 
-const txArtistTopSongs = async(artistName: string): Promise<any[]> => {
+const txArtistTopSongs = async(artistName: string, limit = 20): Promise<any[]> => {
   const cname = cleanSingerName(artistName)
   let singerMid = txSingerMidCache.get(cname)
   if (!singerMid) {
@@ -682,12 +736,13 @@ const txArtistTopSongs = async(artistName: string): Promise<any[]> => {
   }
   if (!singerMid) return []
 
+  const num = limit <= 20 ? 30 : Math.min(50, limit + 12)
   const resp: any = await withTimeout(txSignRequest({
     comm: { cv: 4747474, ct: 24, format: 'json', inCharset: 'utf-8', outCharset: 'utf-8', uin: 0 },
     req: {
       module: 'musichall.song_list_server',
       method: 'GetSingerSongList',
-      param: { singerMid, order: 1, begin: 0, num: 40 },
+      param: { singerMid, order: 1, begin: 0, num },
     },
   }), 7000)
   const songList: any[] = resp?.body?.req?.data?.songList ?? []
@@ -712,29 +767,39 @@ const txArtistTopSongs = async(artistName: string): Promise<any[]> => {
 export const sortSourcesByPreference = (scores: Record<string, number>, allowed = ['wy', 'tx', 'kw', 'kg', 'mg']): string[] =>
   [...allowed].sort((a, b) => (scores[b] ?? 0.5) - (scores[a] ?? 0.5))
 
-export const artistTopSongs = async(artistName: string, preferredSources: string[] = ['kw', 'wy', 'tx']): Promise<any[]> => {
+export const artistTopSongs = async(
+  artistName: string,
+  preferredSources: string[] = ['kw', 'wy', 'tx'],
+  limit = 20,
+): Promise<any[]> => {
   const clean = String(artistName ?? '').trim()
-  if (!clean) return []
+  if (!clean || isNoisySinger(clean)) return []
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 20)))
   const order = ['kw', 'wy', 'tx'].sort((a, b) => {
     const ia = preferredSources.indexOf(a)
     const ib = preferredSources.indexOf(b)
     return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
   })
-  const cacheKey = `${cleanSingerName(clean)}|${order[0]}`
+  const cacheKey = `${cleanSingerName(clean)}|${order[0]}|${safeLimit}`
   const hit = artistTopCache.get(cacheKey)
   if (hit) return hit
 
   for (const src of order) {
     try {
       let list: any[] = []
-      if (src === 'kw') list = await kwArtistTopSongs(clean)
+      if (src === 'kw') list = await kwArtistTopSongs(clean, safeLimit)
       else if (src === 'wy') list = await wyArtistTopSongs(clean)
-      else if (src === 'tx') list = await txArtistTopSongs(clean)
-      // 过滤伴奏 / DJ / 翻唱 / Live 噪音，并确认歌手匹配
+      else if (src === 'tx') list = await txArtistTopSongs(clean, safeLimit)
+      // 宁缺毋滥：过滤伴奏 / DJ / 翻唱 / Live / 噪音歌手 / 4+人群星合唱，并确认歌手匹配
       const cleanList = list.filter(s =>
-        singersOverlap(s.singer, clean) && !isNoisyTitle(s.name, { allowLive: false, allowInstrumental: false }),
+        singersOverlap(s.singer, clean) && !isNoisySong(s, { allowLive: false, allowInstrumental: false, maxSingers: 4 }),
       )
-      const finalList = cleanList.length >= 6 ? cleanList : list.filter(s => singersOverlap(s.singer, clean) && !isNoisyTitle(s.name, { allowLive: true, allowInstrumental: false }))
+      const rawFinal = cleanList.length >= 6
+        ? cleanList
+        : list.filter(s =>
+            singersOverlap(s.singer, clean) && !isNoisySong(s, { allowLive: true, allowInstrumental: false, maxSingers: 4 }),
+          )
+      const finalList = rawFinal.slice(0, safeLimit)
       if (finalList.length) {
         artistTopCache.set(cacheKey, finalList)
         return finalList
@@ -764,7 +829,7 @@ export const searchCoOccurrencePlaylists = async(
       const filtered = (r.list ?? [])
         .filter((l: any) => {
           if (!l?.id || !l.name) return false
-          if (isNoiseTag(l.name) || isSingleArtistDump(l.name)) return false
+          if (isHardPlaylistNoiseTag(l.name) || isSingleArtistDump(l.name)) return false
           const total = Number(l.total) || 0
           if (total > 0 && (total < 12 || total > 350)) return false
           return true
@@ -860,7 +925,7 @@ export const fetchBucketCandidates = async(
       const sl = await withTimeout(songLists(chosenSrc, null, tagId, page), 8000)
       const cleanLists = (sl.list ?? []).filter((l: any) => {
         if (!l?.id || !l.name) return false
-        if (isNoiseTag(l.name)) return false
+        if (isHardPlaylistNoiseTag(l.name)) return false
         const total = Number(l.total) || 0
         if (total > 0 && (total < 10 || total > 400)) return false
         return true
@@ -894,7 +959,7 @@ export const fetchBucketCandidates = async(
   const byKey = new Map<string, any>()
   for (const song of results) {
     if (!song?.id || !song.name) continue
-    if (isNoisyTitle(song.name, { allowLive: false, allowInstrumental })) continue
+    if (isNoisySong(song, { allowLive: false, allowInstrumental })) continue
     const key = nameKey(song)
     const prev = byKey.get(key)
     if (!prev || scoreRank(song.source) > scoreRank(prev.source)) {

@@ -305,12 +305,19 @@ const mergeTsMap = (a: any, b: any, cap: number): Record<string, number> => {
   const entries = [...merged.entries()].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).slice(0, cap)
   return Object.fromEntries(entries)
 }
-const mergeWeightedMap = (a: any, b: any, cap: number, halfLifeMs: number): Record<string, { w: number, t: number }> => {
+const PROTECTED_SYNC_NEG_BUCKETS = new Set(['genre_pop'])
+const mergeWeightedMap = (
+  a: any,
+  b: any,
+  cap: number,
+  halfLifeMs: number,
+  skipKeys?: ReadonlySet<string>,
+): Record<string, { w: number, t: number }> => {
   const merged = new Map<string, { w: number, t: number }>()
   for (const src of [a, b]) {
     if (!isObj(src)) continue
     for (const [k, raw] of Object.entries<any>(src)) {
-      if (!k || !isObj(raw)) continue
+      if (!k || (skipKeys && skipKeys.has(k)) || !isObj(raw)) continue
       const w = raw.w
       const t = raw.t
       if (typeof w != 'number' || !Number.isFinite(w) || w <= 0) continue
@@ -349,7 +356,7 @@ const normalizeRecMem = (raw: any) => ({
   shown: mergeTsMap(raw?.shown, null, 250),
   explored: mergeTsMap(raw?.explored, null, 30),
   dislikedBuckets: mergeTsMap(raw?.dislikedBuckets, null, 30),
-  negBuckets: mergeWeightedMap(raw?.negBuckets, null, 40, 21 * REC_DAY),
+  negBuckets: mergeWeightedMap(raw?.negBuckets, null, 40, 21 * REC_DAY, PROTECTED_SYNC_NEG_BUCKETS),
   negSingers: mergeWeightedMap(raw?.negSingers, null, 100, 30 * REC_DAY),
   negSeeds: mergeWeightedMap(raw?.negSeeds, null, 80, 14 * REC_DAY),
   negPlaylists: mergeWeightedMap(raw?.negPlaylists, null, 80, 30 * REC_DAY),
@@ -391,7 +398,7 @@ const recMemoryDomain: Domain = {
       shown: mergeTsMap(local.shown, last.v?.shown, 250),
       explored: mergeTsMap(local.explored, last.v?.explored, 30),
       dislikedBuckets: mergeTsMap(local.dislikedBuckets, last.v?.dislikedBuckets, 30),
-      negBuckets: mergeWeightedMap(local.negBuckets, last.v?.negBuckets, 40, 21 * REC_DAY),
+      negBuckets: mergeWeightedMap(local.negBuckets, last.v?.negBuckets, 40, 21 * REC_DAY, PROTECTED_SYNC_NEG_BUCKETS),
       negSingers: mergeWeightedMap(local.negSingers, last.v?.negSingers, 100, 30 * REC_DAY),
       negSeeds: mergeWeightedMap(local.negSeeds, last.v?.negSeeds, 80, 14 * REC_DAY),
       negPlaylists: mergeWeightedMap(local.negPlaylists, last.v?.negPlaylists, 80, 30 * REC_DAY),
