@@ -3,6 +3,7 @@
 // 桌面端 Electron 与 Android WebView（src/android/shims/{needle,crypto}.ts）行为完全一致。
 import needle from 'needle'
 import { agentFor } from './net'
+import { load, save } from './store'
 import { boardDetail, normSongs, rawSdk, searchMusic, searchSongLists, songListDetail, songLists } from './music'
 import { eapi, weapi } from './lx/utils/musicSdk/wy/utils/crypto'
 import wyMusicDetail from './lx/utils/musicSdk/wy/musicDetail'
@@ -96,8 +97,8 @@ const createLimiter = (maxConcurrent: number) => {
   }
 }
 
-// 网易云接口限流 ≤2 并发，防止突发请求被 405/风控
-const wyLimit = createLimiter(2)
+// 网易云接口限流 ≤3 并发，防止突发请求被 405/风控（被限流时有备用接口和备选池兜底）
+const wyLimit = createLimiter(3)
 
 const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
   new Promise<T>((resolve, reject) => {
@@ -294,6 +295,21 @@ const wyHqCache = new BoundedCache<WyPlaylistSummary[]>(150, 24 * HOUR)
 const artistTopCache = new BoundedCache<any[]>(400, 24 * HOUR)
 const bucketCache = new BoundedCache<any[]>(120, 6 * HOUR)
 
+// ---------- 跨平台匹配结果落盘（重启后不用把几百首爱歌重新搜一遍；只存匹配成功的） ----------
+
+interface RecIds { tx: Record<string, number>, wy: Record<string, number> }
+const MAX_REC_IDS = 3000
+const savedId = (platform: keyof RecIds, key: string): number | undefined =>
+  load<RecIds>('recIds', { tx: {}, wy: {} })?.[platform]?.[key]
+const rememberId = (platform: keyof RecIds, key: string, id: number) => {
+  const all = load<RecIds>('recIds', { tx: {}, wy: {} }) ?? { tx: {}, wy: {} }
+  const map = all[platform] ??= {}
+  map[key] = id
+  const keys = Object.keys(map)
+  if (keys.length > MAX_REC_IDS) for (const k of keys.slice(0, keys.length - MAX_REC_IDS)) delete map[k]
+  save('recIds', all)
+}
+
 // ---------- 1. QQ 音乐相似歌曲（含 null-safe album 保护 + 精准 ID 匹配 + 元数据收集） ----------
 
 export const toTxSongId = async(song: any): Promise<number | null> => {
@@ -301,6 +317,8 @@ export const toTxSongId = async(song: any): Promise<number | null> => {
   if (song.source === 'tx' && Number(song.songId) > 0) return Number(song.songId)
   const key = nameKey(song)
   if (!key || key.startsWith('|')) return null
+  const saved = savedId('tx', key)
+  if (saved) return saved
   if (txIdCache.has(key)) return txIdCache.get(key) ?? null
   try {
     const query = `${cleanTitle(song.name) || song.name} ${mainSinger(song)}`.trim()
@@ -308,6 +326,7 @@ export const toTxSongId = async(song: any): Promise<number | null> => {
     const hit = pickBestMatch(song, r.list ?? [])
     const id = hit?.songId && Number(hit.songId) > 0 ? Number(hit.songId) : null
     txIdCache.set(key, id)
+    if (id) rememberId('tx', key, id)
     return id
   } catch {
     return null
@@ -461,6 +480,8 @@ export const toWySongId = async(song: any): Promise<number | null> => {
   if (song.source === 'wy' && /^\d+$/.test(String(song.songmid ?? ''))) return Number(song.songmid)
   const key = nameKey(song)
   if (!key || key.startsWith('|')) return null
+  const saved = savedId('wy', key)
+  if (saved) return saved
   if (wyIdCache.has(key)) return wyIdCache.get(key) ?? null
   try {
     const query = `${cleanTitle(song.name) || song.name} ${mainSinger(song)}`.trim()
@@ -468,6 +489,7 @@ export const toWySongId = async(song: any): Promise<number | null> => {
     const hit = pickBestMatch(song, r.list ?? [])
     const id = hit?.songmid && /^\d+$/.test(String(hit.songmid)) ? Number(hit.songmid) : null
     wyIdCache.set(key, id)
+    if (id) rememberId('wy', key, id)
     return id
   } catch {
     return null
@@ -529,6 +551,17 @@ export const wySimiPlaylists = async(song: any): Promise<WyPlaylistSummary[]> =>
   }
 }
 
+/** 歌单详情：weapi 被限流（405 操作频繁）后的一段时间里直接走 eapi v6，两边互为备份 */
+let wyDetailBlockedUntil = 0
+const wyPlaylistDetail = async(sid: string, n: number): Promise<any> => {
+  if (Date.now() >= wyDetailBlockedUntil) {
+    const body = await httpPostForm('https://music.163.com/weapi/v3/playlist/detail', weapi({ id: Number(sid) || sid, n, s: 8 }), WY_HEADERS, 8000).catch(() => null)
+    if (body?.code === 200 && body.playlist) return body
+    if (body?.code === 405 || body?.code === 406) wyDetailBlockedUntil = Date.now() + 20 * 60_000
+  }
+  return httpPostForm('http://interface.music.163.com/eapi/batch', eapi('/api/v6/playlist/detail', { id: sid, n, s: 8 }), WY_HEADERS, 8000)
+}
+
 export const fetchWyPlaylistTracks = async(id: string | number, cap = 80, offset = 0): Promise<any[]> => {
   const sid = String(id ?? '').trim()
   if (!sid) return []
@@ -550,9 +583,7 @@ export const fetchWyPlaylistTracks = async(id: string | number, cap = 80, offset
       return list
     }
 
-    const body = await wyLimit(() =>
-      httpPostForm('https://music.163.com/weapi/v3/playlist/detail', weapi({ id: Number(sid) || sid, n: Math.min(safeCap, 1000), s: 8 }), WY_HEADERS, 8000),
-    )
+    const body = await wyLimit(() => wyPlaylistDetail(sid, Math.min(safeCap, 1000)))
     if (!body || body.code !== 200 || !body.playlist) return []
     const trackIds = (body.playlist.trackIds ?? []).map((t: any) => t?.id).filter(Boolean)
     if (trackIds.length) wyPlIdsCache.set(sid, trackIds)
@@ -714,7 +745,7 @@ const wyArtistTopSongs = async(artistName: string): Promise<any[]> => {
   return songs
 }
 
-const txArtistTopSongs = async(artistName: string, limit = 20): Promise<any[]> => {
+const txSingerMidOf = async(artistName: string): Promise<string | undefined> => {
   const cname = cleanSingerName(artistName)
   let singerMid = txSingerMidCache.get(cname)
   if (!singerMid) {
@@ -734,6 +765,40 @@ const txArtistTopSongs = async(artistName: string, limit = 20): Promise<any[]> =
       txSingerMidCache.set(cname, singerMid)
     }
   }
+  return singerMid
+}
+
+const simSingerCache = new BoundedCache<string[]>(400, 24 * HOUR)
+/** QQ 音乐「相似歌手」（免登录，每位约 5 个） */
+export const similarSingers = async(artistName: string): Promise<string[]> => {
+  const cname = cleanSingerName(artistName)
+  if (!cname || isNoisySinger(artistName)) return []
+  const hit = simSingerCache.get(cname)
+  if (hit) return hit
+  try {
+    const singerMid = await txSingerMidOf(artistName)
+    if (!singerMid) return []
+    const body = await httpPostJson('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      comm: { ct: 24, cv: 0, format: 'json' },
+      req: { module: 'music.SimilarSingerSvr', method: 'GetSimilarSingerList', param: { singerMid, number: 12 } },
+    }, { Referer: 'https://y.qq.com/' }, 7000)
+    const names: string[] = []
+    for (const s of body?.req?.data?.singerlist ?? []) {
+      const name = String(s?.singerName ?? s?.name ?? '').trim()
+      if (!name || isNoisySinger(name)) continue
+      names.push(name)
+      const mid = s?.singerMid ?? s?.mid
+      if (mid) txSingerMidCache.set(cleanSingerName(name), String(mid))
+    }
+    if (names.length) simSingerCache.set(cname, names)
+    return names
+  } catch {
+    return []
+  }
+}
+
+const txArtistTopSongs = async(artistName: string, limit = 20): Promise<any[]> => {
+  const singerMid = await txSingerMidOf(artistName)
   if (!singerMid) return []
 
   const num = limit <= 20 ? 30 : Math.min(50, limit + 12)

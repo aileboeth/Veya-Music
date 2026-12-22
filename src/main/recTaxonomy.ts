@@ -103,7 +103,7 @@ export const isHardPlaylistNoiseTag = (text: any): boolean => HARD_PLAYLIST_NOIS
 export const LIVE_TITLE_RE = /(?:[(（[【]\s*(?:live|现场|演唱会|音乐节|unplugged|声生不息|我是歌手|天赐的声音|跨年|巡演)[^)）\]】]*[)）\]】]|\blive\b|现场版)/i
 export const INSTRUMENTAL_TITLE_RE = /(?:伴奏|纯音乐版|消音|卡拉\s*OK|instrumental|karaoke|off\s*vocal|backing\s*track|铃声|试听|片段|和声伴奏)/i
 export const REMIX_COVER_TITLE_RE = /(?:[(（[【][^)）\]】]*?(?:(?:\b|\d)dj(?:\b|\d|mix)|remix|mashup|bootleg|\brework\b|\bvip\s*mix\b|\bclub\s*mix\b|\bextended\s*mix\b|\b(?:haocore|hardcore)\s*mix\b|\bhardstyle\b|翻唱|翻自|原唱|\bcover\b|加速|降调|0\.8x|0\.9x|1\.2x|\bsped\s*up\b|\bslowed\b|\breverb\b|串烧|连唱|组曲|网友改编|改编版|热播版|抖音版|烟嗓版|女生版|男生版|戏腔版)[^)）\]】]*[)）\]】]|\bdj版|\bdj\s*remix\b|\bmashup\b|\bremix\b|翻唱|\bcover\b|加速版|降调版|串烧|网友改编)/i
-export const NON_MUSIC_TITLE_RE = /发明人[:：]|发明项目[:：]|小品|相声|评书|脱口秀|广播剧|有声书|朗诵|鬼畜/i
+export const NON_MUSIC_TITLE_RE = /发明人[:：]|发明项目[:：]|小品|相声|评书|脱口秀|广播剧|有声书|朗诵|鬼畜|专访|访谈|采访|有话说|对你说晚安|官方歌单|播客|广播节目|片花|预告片|花絮|口播/i
 
 const isMashupConcatTitle = (title: string): boolean => {
   if (!title.includes('+')) return false
@@ -127,7 +127,7 @@ export const isNoisyTitle = (
 }
 
 /** 噪音歌手：中文 DJ 改混音账号（避免误伤 DJ Snake 等欧美正规制作人）及工作室/群星/伴奏/翻唱账号 */
-export const NOISY_SINGER_RE = /(?:(?:^|[\s、&/，,;；|])dj[\s._-]*[\u4e00-\u9fff]|[\u4e00-\u9fff]dj(?:$|[\s、&/，,;；|])|影音工作室|文化传媒|音乐工作室|伴奏|翻唱|华语群星|群星|网络歌手)/i
+export const NOISY_SINGER_RE = /(?:(?:^|[\s、&/，,;；|])dj[\s._-]*[\u4e00-\u9fff]|[\u4e00-\u9fff]dj(?:$|[\s、&/，,;；|])|影音工作室|文化传媒|音乐工作室|伴奏|翻唱|华语群星|群星|网络歌手|官方歌单|助眠|播客|盲盒|电台(?:$|[、&/，,;；|])|[\u4e00-\u9fff]\.(?:$|[、&/，,;；|]))/i
 
 export const isNoisySinger = (singer: any): boolean => NOISY_SINGER_RE.test(String(singer ?? ''))
 
@@ -135,7 +135,14 @@ export const isNoisySinger = (singer: any): boolean => NOISY_SINGER_RE.test(Stri
 export const isMegaChorus = (song: any, maxSingers = 5): boolean =>
   singersOf(song?.singer).length >= maxSingers
 
-/** 组合曲目级噪音过滤（标题 + 歌手 + 多人群星大合唱） */
+/** 时长明显不是一首歌（不到 1 分钟的片段 / 超过 12 分钟的节目、串烧）；没有时长信息时不判断 */
+const isOddLength = (interval: any): boolean => {
+  if (!/^\d+(?::\d{1,2}){1,2}$/.test(String(interval ?? ''))) return false
+  const sec = String(interval).split(':').reduce((n, p) => n * 60 + Number(p), 0)
+  return sec > 0 && (sec < 60 || sec > 720)
+}
+
+/** 组合曲目级噪音过滤（标题 + 歌手 + 时长 + 多人群星大合唱） */
 export const isNoisySong = (
   song: any,
   opts: { allowLive?: boolean, allowInstrumental?: boolean, maxSingers?: number } = {},
@@ -143,6 +150,7 @@ export const isNoisySong = (
   if (!song?.name) return true
   if (isNoisyTitle(song.name, opts)) return true
   if (isNoisySinger(song.singer)) return true
+  if (isOddLength(song.interval)) return true
   if (isMegaChorus(song, opts.maxSingers ?? 5)) return true
   return false
 }
@@ -515,15 +523,15 @@ export const TAXONOMY_BUCKETS: TaxonomyBucket[] = [
     boards: ['tx__29', 'kg__33163', 'kw__64'],
   },
 
-  // ===== Era（年代） =====
+  // ===== Era（年代，按发行年份；「90后 / 00后 / 怀旧」这类听众标签不算） =====
   {
     id: 'era_70s',
     dim: 'era',
     label: '70年代',
     exploreLabel: '探索年代 · 70年代经典',
     explorable: true,
-    keywords: ['70后', '70年代', '70s', '七十年代', '老歌', '怀旧经典'],
-    wyTags: ['70后'],
+    keywords: ['70年代', '70s', '七十年代'],
+    wyTags: [],
     txTags: ['140'],
     kgTags: ['13'],
     kwTags: ['637-10000'],
@@ -537,8 +545,8 @@ export const TAXONOMY_BUCKETS: TaxonomyBucket[] = [
     label: '80年代',
     exploreLabel: '探索年代 · 80年代',
     explorable: true,
-    keywords: ['80后', '80年代', '80s', '八十年代', '复古', 'disco'],
-    wyTags: ['80后'],
+    keywords: ['80年代', '80s', '八十年代', 'disco'],
+    wyTags: [],
     txTags: ['141'],
     kgTags: ['14'],
     kwTags: ['638-10000'],
@@ -551,8 +559,8 @@ export const TAXONOMY_BUCKETS: TaxonomyBucket[] = [
     label: '90年代',
     exploreLabel: '探索年代 · 90年代',
     explorable: true,
-    keywords: ['90后', '90年代', '90s', '九十年代'],
-    wyTags: ['90后'],
+    keywords: ['90年代', '90s', '九十年代'],
+    wyTags: [],
     txTags: ['142'],
     kgTags: ['76'],
     kwTags: ['639-10000'],
@@ -565,13 +573,42 @@ export const TAXONOMY_BUCKETS: TaxonomyBucket[] = [
     label: '00年代',
     exploreLabel: '探索年代 · 00年代',
     explorable: true,
-    keywords: ['00后', '00年代', '千禧年', '2000s'],
-    wyTags: ['怀旧'],
+    keywords: ['00年代', '千禧年', '2000s'],
+    wyTags: [],
     txTags: ['144'],
     kgTags: ['571'],
     kwTags: ['640-10000'],
     mgTags: ['1000587726'],
     boards: ['kg__49224'],
+  },
+  // 2010 年以后只用来如实记录口味画像（以前没有这两档，新歌全被漏掉，画像误以为只爱听 00 年代）
+  {
+    id: 'era_10s',
+    dim: 'era',
+    label: '10年代',
+    exploreLabel: '探索年代 · 10年代',
+    explorable: false,
+    keywords: ['10年代', '2010s'],
+    wyTags: [],
+    txTags: [],
+    kgTags: [],
+    kwTags: [],
+    mgTags: [],
+    boards: [],
+  },
+  {
+    id: 'era_20s',
+    dim: 'era',
+    label: '20年代',
+    exploreLabel: '探索年代 · 20年代',
+    explorable: false,
+    keywords: ['20年代', '2020s'],
+    wyTags: [],
+    txTags: [],
+    kgTags: [],
+    kwTags: [],
+    mgTags: [],
+    boards: [],
   },
 ]
 
@@ -739,6 +776,8 @@ export const mapTxMetaToBuckets = (meta: { language?: number, genre?: number, ti
     else if (y >= 1980 && y <= 1989) out.push('era_80s')
     else if (y >= 1990 && y <= 1999) out.push('era_90s')
     else if (y >= 2000 && y <= 2009) out.push('era_00s')
+    else if (y >= 2010 && y <= 2019) out.push('era_10s')
+    else if (y >= 2020 && y <= 2029) out.push('era_20s')
   }
   return out
 }

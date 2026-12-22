@@ -31,6 +31,7 @@ import {
   getAllHarvestedTxMeta,
   getHarvestedTxMeta,
   searchCoOccurrencePlaylists,
+  similarSingers,
   sortSourcesByPreference,
   txSimilar,
   txSimilarById,
@@ -64,6 +65,8 @@ export interface RecordEvent {
 
 const DAY = 86400_000
 const HOUR = 3600_000
+/** 口味指纹的算法版本：改了算法就换，旧缓存自动作废重算 */
+const TASTE_VER = 'v3_'
 
 /** sp = 从搜索结果点开播放的次数；days = 在多少个不同日子里听过；lastSkip / skipStreak / quickSkips / partialSkips = 跳过负反馈；autoDone / manualPlays = 区分主动点播与挂机自然播完 */
 export interface SongStat {
@@ -428,6 +431,20 @@ const recordExploredBuckets = (bucketIds: string[]) => {
   saveRecMemory(mem)
 }
 
+/**
+ * 推荐来的歌被切掉：对「把它推出来的」种子歌、歌单和歌手轻度降权（力度约为点「不喜欢」的三分之一，过几周自动淡化）。
+ * 以前切歌只影响这一首，同一张歪掉的歌单会接着推。
+ */
+const noteRecSkip = (song: any, partial: boolean, now: number) => {
+  if (!song?._rec || song._revisit || song._comfort) return
+  const k = partial ? 0.6 : 1
+  const mem = getRecMemory()
+  if (typeof song._seedKey === 'string') addNegWeight(mem.negSeeds ??= {}, song._seedKey, 0.35 * k, NEG_SEED_HALF_LIFE, now, 2)
+  if (typeof song._playlistId === 'string') addNegWeight(mem.negPlaylists ??= {}, song._playlistId, 0.6 * k, NEG_PLAYLIST_HALF_LIFE, now, 3)
+  addNegWeight(mem.negSingers ??= {}, cleanSingerName(mainSinger(song)), 0.35 * k, NEG_SINGER_HALF_LIFE, now, 2)
+  saveRecMemory(mem)
+}
+
 // ---------- 记录听歌行为（兼容旧签名 record(song, type, from) 与新签名 record(song, { type, from, partial, auto })） ----------
 
 export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEvent, legacyFrom?: string) => {
@@ -472,6 +489,7 @@ export const record = (song: any, evOrType: 'play' | 'done' | 'skip' | RecordEve
     st.skipStreak = (st.skipStreak ?? 0) + 1
     if (partial) st.partialSkips = (st.partialSkips ?? 0) + 1
     else st.quickSkips = (st.quickSkips ?? 0) + 1
+    noteRecSkip(song, partial, now)
   }
 
   const ids = Object.keys(stats.songs)
@@ -555,6 +573,8 @@ export const clearStats = () => {
   save('daily', null, true)
   save('recMemory', emptyRecMemory(), true)
   save('recTaste', null, true)
+  save('recIds', { tx: {}, wy: {} }, true)
+  save('recReserve', [], true)
   tasteMemCache = null
   dislikeUndoHistory.clear()
 }
@@ -609,6 +629,8 @@ interface UserProfile {
   libraryIds: Set<string>
   libraryKeys: Set<string>
   libraryTitleSingers: Map<string, Set<string>>
+  /** 收藏 / 听过 / 切过 / 不喜欢的歌：歌名 → 歌手。同一首歌各平台的歌手顺序可能不同，只比第一位歌手会漏 */
+  seenTitleSingers: Map<string, string[]>
   recLibraryCount: number
   knownSongKeys: Set<string>
   knownArtists: Set<string>
@@ -955,6 +977,19 @@ export const buildProfile = (): UserProfile => {
 
   const topArtists = [...artists.entries()].filter(([, w]) => w > 0.3).sort((a, b) => b[1] - a[1])
 
+  const seenTitleSingers = new Map<string, string[]>()
+  const markSeen = (song: any) => {
+    const ct = cleanTitle(song?.name)
+    if (!ct || !song.singer) return
+    const arr = seenTitleSingers.get(ct)
+    if (arr) arr.push(String(song.singer))
+    else seenTitleSingers.set(ct, [String(song.singer)])
+  }
+  for (const e of byKey.values()) {
+    if (libraryKeys.has(e.key) || e.plays >= 2 || e.done >= 1 || e.skips >= 1) markSeen(e.song)
+  }
+  for (const info of dislikedInfos()) markSeen(info)
+
   return {
     entries,
     byKey,
@@ -970,6 +1005,7 @@ export const buildProfile = (): UserProfile => {
     libraryIds,
     libraryKeys,
     libraryTitleSingers,
+    seenTitleSingers,
     recLibraryCount,
     knownSongKeys,
     knownArtists,
@@ -986,6 +1022,9 @@ export const buildProfile = (): UserProfile => {
   }
 }
 
+const alreadySeen = (profile: UserProfile, song: any): boolean =>
+  !!profile.seenTitleSingers.get(cleanTitle(song?.name))?.some(s => singersOverlap(s, song.singer))
+
 // ---------- 辅助：并发控制 & 分层抽样（彻底打破前 50 首悬崖） ----------
 
 const mapLimit = async<T, R>(items: T[], limit: number, fn: (item: T, idx: number) => Promise<R>): Promise<R[]> => {
@@ -1000,6 +1039,9 @@ const mapLimit = async<T, R>(items: T[], limit: number, fn: (item: T, idx: numbe
   return out
 }
 
+/** 平时很少听的语种（占比不到 10%）每批最多占几个种子，免得抽到一首外语歌就带出一串 */
+interface MinorLangQuota { left: number, is: (song: any) => boolean }
+
 const weightedPickUniqueArtist = (
   pool: ScoredEntry[],
   count: number,
@@ -1007,6 +1049,7 @@ const weightedPickUniqueArtist = (
   usedArtists: Set<string>,
   recMem?: RecMemory,
   now = Date.now(),
+  minor?: MinorLangQuota,
 ): ScoredEntry[] => {
   const avail = pool.filter(e => !usedKeys.has(e.key) && !usedArtists.has(cleanSingerName(mainSinger(e.song))))
   const picked: ScoredEntry[] = []
@@ -1025,6 +1068,10 @@ const weightedPickUniqueArtist = (
       if (r <= 0) break
     }
     const chosen = avail.splice(idx, 1)[0]
+    if (minor?.is(chosen.song)) {
+      if (minor.left <= 0) continue
+      minor.left--
+    }
     const artist = cleanSingerName(mainSinger(chosen.song))
     usedKeys.add(chosen.key)
     if (artist) {
@@ -1054,6 +1101,7 @@ const sampleStratifiedSeeds = (
   totalCount: number,
   explicitSeeds?: any[],
   recMem?: RecMemory,
+  langDist?: Record<string, number>,
 ): Array<{ song: any, w: number, searched?: boolean, explicit?: boolean }> => {
   const out: Array<{ song: any, w: number, searched?: boolean, explicit?: boolean }> = []
   const usedKeys = new Set<string>()
@@ -1069,7 +1117,8 @@ const sampleStratifiedSeeds = (
     if (!inLib && (profile.removedIds.has(s.id) || profile.removedKeys.has(k))) return false
     if (singersOf(s.singer).some(n => profile.dislikedSingers.has(cleanSingerName(n)))) return false
     const entry = profile.byKey.get(k)
-    if (entry && (entry.skipStreak > 0 || (entry.lastSkip > 0 && now - entry.lastSkip < 24 * HOUR))) return false
+    // 单曲电台是用户点名要的，哪怕刚切过这首也照样以它为准
+    if (explicitSeeds!.length > 1 && entry && (entry.skipStreak > 0 || (entry.lastSkip > 0 && now - entry.lastSkip < 24 * HOUR))) return false
     return true
   })
 
@@ -1103,16 +1152,26 @@ const sampleStratifiedSeeds = (
     out.push({ song: s, w: Math.max(3.5, (entry?.w ?? 2.5) * 1.35) * negMult, searched: entry?.searched, explicit: true })
   }
 
-  // 单曲电台（只给 1 首显式种子）：少量补 2~3 首画像种子保多样性，主体仍强锚定该曲
+  // 单曲电台（只给 1 首显式种子）：补 2~3 首同语种的画像种子垫底（权重压得很低，那首歌自己的候选不够时才轮到）
   const targetTotal = isSingleRadio ? Math.min(totalCount, 4) : totalCount
   const remain = Math.max(0, targetTotal - out.length)
   if (!remain) return out
 
   const [loveTarget, heardTarget, histTarget] = allocateQuotas(remain, [0.65, 0.25, 0.10])
+  const anchorLang = isSingleRadio ? detectSongLanguage(baseExplicit[0]) : null
+  const minor: MinorLangQuota | undefined = anchorLang ? { left: 0, is: song => detectSongLanguage(song) !== anchorLang } : langDist && Object.keys(langDist).length
+    ? {
+        left: Math.max(1, Math.round(remain / 8)),
+        is: song => {
+          const lang = detectSongLanguage(song)
+          return !!lang && (langDist[lang] ?? 0) < 0.1
+        },
+      }
+    : undefined
 
-  const pLove = weightedPickUniqueArtist(profile.lovePool, loveTarget, usedKeys, usedArtists, recMem, now)
-  const pHeard = weightedPickUniqueArtist(profile.heardListPool, heardTarget, usedKeys, usedArtists, recMem, now)
-  const pHist = weightedPickUniqueArtist(profile.historyPool, histTarget, usedKeys, usedArtists, recMem, now)
+  const pLove = weightedPickUniqueArtist(profile.lovePool, loveTarget, usedKeys, usedArtists, recMem, now, minor)
+  const pHeard = weightedPickUniqueArtist(profile.heardListPool, heardTarget, usedKeys, usedArtists, recMem, now, minor)
+  const pHist = weightedPickUniqueArtist(profile.historyPool, histTarget, usedKeys, usedArtists, recMem, now, minor)
   const picked = [...pLove, ...pHeard, ...pHist]
 
   // 若某一层不足，优先从「我喜欢/听过/已下载/达标历史」高置信种子补齐，绝不把未听大歌单抽作种子
@@ -1121,7 +1180,7 @@ const sampleStratifiedSeeds = (
     const verifiedSeeds = profile.seeds.filter(
       e => e.inLove || e.done > 0 || e.plays > 0 || e.downloaded || e.qualifiedHistory,
     )
-    picked.push(...weightedPickUniqueArtist(verifiedSeeds, remain - picked.length, usedKeys, usedArtists, recMem, now))
+    picked.push(...weightedPickUniqueArtist(verifiedSeeds, remain - picked.length, usedKeys, usedArtists, recMem, now, minor))
   }
   // 仅纯冷启动曲库（我喜欢 + 听过歌单 + 达标历史 < 6 首）才允许从 unheardListPool 补齐
   if (picked.length < remain && verifiedSeedCount < 6) {
@@ -1131,7 +1190,7 @@ const sampleStratifiedSeeds = (
   for (const e of picked) {
     const effNeg = effectiveNegWeight(recMem?.negSeeds, e.key, NEG_SEED_HALF_LIFE, now)
     const negMult = effNeg > 0 ? Math.pow(0.55, effNeg) : 1
-    out.push({ song: e.song, w: Math.max(0.2, e.w * negMult), searched: e.searched })
+    out.push({ song: e.song, w: isSingleRadio ? out[0].w * 0.2 : Math.max(0.2, e.w * negMult), searched: e.searched })
   }
   return out
 }
@@ -1202,7 +1261,7 @@ const buildLocalTasteSignals = (profile: UserProfile) => {
 }
 
 const tasteSignature = (profile: UserProfile): string =>
-  `v2_${Math.floor(profile.recLibraryCount / 5)}_${Math.floor(profile.libraryKeys.size / 15)}_${Math.floor(profile.seeds.length / 20)}_${profile.topArtists.slice(0, 5).map(a => a[0]).join(',')}`
+  `${TASTE_VER}${Math.floor(profile.recLibraryCount / 5)}_${Math.floor(profile.libraryKeys.size / 15)}_${Math.floor(profile.seeds.length / 20)}_${profile.topArtists.slice(0, 5).map(a => a[0]).join(',')}`
 
 let tastePending: Promise<TasteFingerprint> | null = null
 
@@ -1228,7 +1287,7 @@ const getTasteFingerprint = async(profile: UserProfile, localOnly = false): Prom
   if (localOnly || profile.seeds.length === 0) {
     const fp = finalize()
     if (!cached) tasteMemCache = fp
-    return cached && cached.sig?.startsWith('v2_') && now - cached.updatedAt < 14 * DAY ? cached : fp
+    return cached && cached.sig?.startsWith(TASTE_VER) && now - cached.updatedAt < 14 * DAY ? cached : fp
   }
 
   // 惰性远端补全：抽 6~8 首不同歌手的高权重种子，调网易云 simiPlaylist 聚合 tags[]
@@ -1248,8 +1307,8 @@ const getTasteFingerprint = async(profile: UserProfile, localOnly = false): Prom
                 const b = BUCKET_MAP.get(bid)
                 if (!b) continue
                 // 语种分布以用户实际歌曲检测为准，避免综合大杂烩歌单的「欧美/华语」标签污染语种画像
+                // 年代同理：只看歌曲真实发行年份，歌单标签说的是听众年龄
                 if (b.dim === 'genre') genreRaw[bid] = (genreRaw[bid] ?? 0) + plWeight
-                else if (b.dim === 'era') eraRaw[bid] = (eraRaw[bid] ?? 0) + plWeight
               }
             }
           }
@@ -1470,6 +1529,7 @@ const coldStartRecommend = async(
     if (singersOf(s.singer).some(n => profile.dislikedSingers.has(cleanSingerName(n)))) continue
     const st = profile.byKey.get(k)
     if (st && (st.plays >= 2 || st.done >= 1 || st.skips >= 1)) continue
+    if (alreadySeen(profile, s)) continue
     if (isNoisySong(s, { allowLive: profile.allowLive, allowInstrumental: profile.allowInstrumental, maxSingers: 5 })) continue
     const a = cleanSingerName(mainSinger(s))
     if (a && (perArtist.get(a) ?? 0) >= 1) continue
@@ -1522,7 +1582,7 @@ interface CandidateAcc {
   score: number
   bestPart: number
   reason: string
-  channel: 'sim' | 'co' | 'artist' | 'tag'
+  channel: 'sim' | 'co' | 'artist' | 'near' | 'tag'
   coHits: number
   bridgeIds: Set<number>
   playlistId?: string
@@ -1532,6 +1592,29 @@ interface CandidateAcc {
   primarySeedKey?: string
   bucketIds: Set<string>
   pop?: number
+}
+
+interface FetchedPlaylist {
+  plId: string
+  source: string
+  reason: string
+  anchorSeedKey?: string
+  weight: number
+  trackCount: number
+  bucketIds: string[]
+  tracks: any[]
+}
+
+/**
+ * 备选池：每批没用上的高可信候选（同歌单 / 喜欢或相近的歌手）存下来。
+ * 平台限流、超时让某一批缺料时从这里补，不再拿不准的歌硬凑。
+ */
+interface ReserveItem { s: any, c: 'co' | 'artist' | 'near', r: string, w: number, t: number, p?: string, k?: string }
+const RESERVE_CAP = 100
+const RESERVE_TTL = 4 * DAY
+const getReserve = (): ReserveItem[] => {
+  const now = Date.now()
+  return (load<ReserveItem[]>('recReserve', []) ?? []).filter(x => x?.s?.id && now - x.t < RESERVE_TTL)
 }
 
 export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamResult> => {
@@ -1560,7 +1643,8 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   const newTarget = Math.max(1, count - forgotten.length)
 
   // 2. 分层抽取种子（含显式种子 + negSeeds 降权）
-  const seeds = sampleStratifiedSeeds(profile, count >= 25 ? 10 : 8, opts.seeds, recMem)
+  const syncDist = getSyncDistributions(profile)
+  const seeds = sampleStratifiedSeeds(profile, count >= 25 ? 10 : 8, opts.seeds, recMem, syncDist.langDist)
   if (!seeds.length) {
     const coldSongs = await coldStartRecommend(newTarget, profile, excludeIds, excludeKeys)
     const combined = interleaveNewAndForgotten(coldSongs, forgotten, count)
@@ -1571,7 +1655,8 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   const maxSeedW = Math.max(1e-6, ...seeds.map(s => s.w))
   const seedKeys = new Set(seeds.map(s => nameKey(s.song)))
   const recentShown = recMem.shown
-  const syncDist = getSyncDistributions(profile)
+  const anchorKey = opts.seeds?.length === 1 ? nameKey(opts.seeds[0]) : ''
+  const isSingleRadio = opts.seeds?.length === 1 && seeds[0]?.explicit === true && nameKey(seeds[0].song) === nameKey(opts.seeds[0])
   const localProtectedBuckets = getProtectedCoreBuckets(syncDist.langDist, syncDist.genreDist, syncDist.eraDist)
 
   const isHardExcluded = (song: any, key: string): boolean => {
@@ -1583,6 +1668,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     if (singersOf(song.singer).some(n => profile.dislikedSingers.has(cleanSingerName(n)))) return true
     const st = profile.byKey.get(key)
     if (st && (st.plays >= 2 || st.done >= 1 || st.skips >= 1)) return true
+    if (alreadySeen(profile, song)) return true
     if (isNoisySong(song, { allowLive: profile.allowLive, allowInstrumental: profile.allowInstrumental, maxSingers: 5 })) return true
     return false
   }
@@ -1609,11 +1695,10 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     return { libHits, artistHits }
   }
   const calcOverlapMult = (tracks: any[]): number => {
+    // 按「歌单里有多少是你收藏的歌 / 常听的歌手」连续打分：越像你自己会建的歌单，里面没听过的歌越可信
     const { libHits, artistHits } = measureOverlap(tracks)
-    if (libHits >= 3 || artistHits >= 4) return 1.35
-    if (libHits >= 1 || artistHits >= 2) return 1.0
-    if (libHits === 0 && artistHits === 0) return 0.45
-    return 0.75
+    const share = (libHits + artistHits * 0.4) / Math.max(20, tracks.length)
+    return Math.min(1.9, 0.4 + share * 4)
   }
 
   // ===== 四路混合召回 =====
@@ -1621,7 +1706,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   // 通道 1（~40%）：双平台单曲相似（1-hop QQ + 网易云，外加 6~8 个核心主力语种桥接点做 2-hop 共识扩池）
   const ch1Promise = (async() => {
     const txSeeds = seeds.slice(0, 7)
-    const wySeeds = seeds.slice(0, 5)
+    const wySeeds = seeds.slice(0, 3)
     const [txGroups, wyGroups] = await Promise.all([
       mapLimit(txSeeds, 4, async s => ({ seed: s, platform: 'tx' as const, hop: 1 as const, bridgeId: undefined as number | undefined, list: await txSimilar(s.song).catch(() => []) })),
       mapLimit(wySeeds, 2, async s => ({ seed: s, platform: 'wy' as const, hop: 1 as const, bridgeId: undefined as number | undefined, list: await wySimilar(s.song).catch(() => []) })),
@@ -1713,7 +1798,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
         if (pickedTxIds.has(b.txId) || pickedBridgeKeys.has(b.key)) continue
         if (opts.coreOnly && !b.isCoreSeed) continue
         if (opts.primaryLangOnly && !b.isPrimaryLang) continue
-        if ((perSeedBridgeCount.get(b.seedKey) ?? 0) >= 2) continue
+        if ((perSeedBridgeCount.get(b.seedKey) ?? 0) >= (isSingleRadio && b.seedKey === anchorKey ? 6 : 2)) continue
         if (opts.uniqueSingerOnly && b.singerKey && usedBridgeSingers.has(b.singerKey)) continue
         pickedTxIds.add(b.txId)
         pickedBridgeKeys.add(b.key)
@@ -1740,9 +1825,81 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     return [...txGroups, ...wyGroups, ...twoHopGroups]
   })()
 
+  /** 用 2 组喜爱歌手对搜 3 张高播放歌单（实测是命中率最高的来源之一；单曲电台要围着那首歌转，不加） */
+  const fetchArtistPairPlaylists = async(): Promise<FetchedPlaylist[]> => {
+    if (isSingleRadio || !profile.topArtists.length) return []
+    const topPool = profile.topArtists.slice(0, 12).map(a => a[0]).filter(Boolean)
+    const queryItems: Array<{ query: string, label: string }> = []
+    if (topPool.length >= 2) {
+      const pairs: Array<[string, string]> = []
+      for (let i = 0; i < topPool.length; i++) {
+        for (let j = i + 1; j < topPool.length; j++) {
+          pairs.push([topPool[i], topPool[j]])
+        }
+      }
+      for (let i = pairs.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        ;[pairs[i], pairs[j]] = [pairs[j], pairs[i]]
+      }
+      for (const [a1, a2] of pairs.slice(0, 2)) {
+        queryItems.push({ query: `${a1} ${a2}`, label: `${a1}、${a2}` })
+      }
+    } else if (topPool.length === 1) {
+      queryItems.push({ query: `${topPool[0]} 精选`, label: topPool[0] })
+    }
+
+    const seenPlIds = new Set<string>()
+    const extraGroups = await mapLimit(queryItems, 2, async qi => ({
+      label: qi.label,
+      list: await searchCoOccurrencePlaylists(qi.query, profile.preferredSources, 6).catch(() => []),
+    }))
+    const dedupedExtra: Array<{ id: string, source: string, name: string, playCount: number, total: number, label: string }> = []
+    for (const grp of extraGroups) {
+      for (const pl of grp.list) {
+        const plId = `${pl.source}_${pl.id}`
+        if (seenPlIds.has(plId)) continue
+        if (isHardPlaylistNoiseTag(pl.name) || isSingleArtistDump(pl.name)) continue
+        if (pl.total > 0 && (pl.total < 15 || pl.total > 300)) continue
+        seenPlIds.add(plId)
+        dedupedExtra.push({ ...pl, label: grp.label })
+      }
+    }
+    const extraPls = dedupedExtra
+      .sort((a, b) => {
+        const scoreOf = (x: typeof a) =>
+          (x.total >= 15 && x.total <= 250 ? 1.3 : 1.0) *
+          Math.log1p(Math.max(100, x.playCount)) *
+          Math.pow(0.45, effectiveNegWeight(recMem.negPlaylists, `${x.source}_${x.id}`, NEG_PLAYLIST_HALF_LIFE, now))
+        return scoreOf(b) - scoreOf(a)
+      })
+      .slice(0, 3)
+
+    const extraFetched = await mapLimit(extraPls, 2, async pl => {
+      const plId = `${pl.source}_${pl.id}`
+      const effNegPl = effectiveNegWeight(recMem.negPlaylists, plId, NEG_PLAYLIST_HALF_LIFE, now)
+      const negPlMult = effNegPl > 0 ? Math.pow(0.45, effNegPl) : 1.0
+      const tracks = pl.source === 'wy'
+        ? await fetchWyPlaylistTracks(pl.id, 100, pickPlaylistOffset(pl.total, 100)).catch(() => [])
+        : await songListDetail(pl.source, pl.id, 100).then(r => r.list).catch(() => [])
+      const overlapMult = tracks.length ? calcOverlapMult(tracks) : 1.0
+      return {
+        plId,
+        source: pl.source,
+        reason: pl.label ? `与你常听的 ${pl.label} 同歌单` : `常和《${seeds[0].song.name}》出现在同一歌单`,
+        anchorSeedKey: undefined,
+        weight: 0.9 * negPlMult * overlapMult,
+        trackCount: pl.total || tracks.length || 60,
+        bucketIds: matchBucketsFromText(pl.name),
+        tracks,
+      }
+    })
+    return extraFetched.filter(x => x.tracks.length > 0)
+  }
+
   // 通道 2（~35%）：歌单共现协同过滤（硬噪音过滤 + 大歌单跨段深挖 + 常态化跨平台协同过滤 + 口味重合度校验）
   const ch2Promise = (async() => {
-    const cfSeeds = seeds.slice(0, 5)
+    const pairPromise = fetchArtistPairPlaylists()
+    const cfSeeds = seeds.slice(0, 8)
     const plGroups = await mapLimit(cfSeeds, 2, async s => ({
       seed: s,
       playlists: await wySimiPlaylists(s.song).catch(() => []),
@@ -1830,22 +1987,14 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
         }
         return sc(b) - sc(a)
       })
-      .slice(0, 6)
+      .slice(0, 7)
 
-    const fetched: Array<{
-      plId: string
-      source: string
-      reason: string
-      anchorSeedKey?: string
-      weight: number
-      trackCount: number
-      bucketIds: string[]
-      tracks: any[]
-    }> = []
+    const fetched: FetchedPlaylist[] = []
     const wyFetched = await mapLimit(pickedPls, 2, async pl => {
       const plId = `wy_${pl.id}`
       const effNegPl = effectiveNegWeight(recMem.negPlaylists, plId, NEG_PLAYLIST_HALF_LIFE, now)
       const negPlMult = effNegPl > 0 ? Math.pow(0.45, effNegPl) : 1.0
+      const genericMult = isSingleRadio && /热播|爆款|爆火|全网|神曲|热歌|热曲|热榜|洗脑|年度/.test(pl.name) ? 0.35 : 1.0
       const purityBoost = pl.trackCount >= 15 && pl.trackCount <= 300 ? 1.15 : 1.0
       const offset = pickPlaylistOffset(pl.trackCount, 100)
       const tracks = await fetchWyPlaylistTracks(pl.id, 100, offset).catch(() => [])
@@ -1855,7 +2004,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
         source: 'wy',
         reason: `常和《${pl.anchorSeed.name}》出现在同一歌单`,
         anchorSeedKey: nameKey(pl.anchorSeed),
-        weight: (pl.seedWeight / maxSeedW) * (pl.matchedSeedKeys.size >= 2 ? 1.45 : 1.0) * purityBoost * negPlMult * overlapMult,
+        weight: (pl.seedWeight / maxSeedW) * (pl.matchedSeedKeys.size >= 2 ? 1.45 : 1.0) * purityBoost * negPlMult * overlapMult * genericMult,
         trackCount: pl.trackCount,
         bucketIds: [...pl.bucketIds],
         tracks,
@@ -1863,83 +2012,15 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     })
     fetched.push(...wyFetched.filter(x => x.tracks.length > 0))
 
-    // 常态化跨平台歌单协同过滤：只要已拉歌单 < 4 且有喜爱歌手，主动用 2 组高权歌手对补 2~3 张高播放纯净跨平台歌单
-    if (fetched.length < 4 && profile.topArtists.length >= 1) {
-      const topPool = profile.topArtists.slice(0, 6).map(a => a[0]).filter(Boolean)
-      const queryItems: Array<{ query: string, label: string }> = []
-      if (topPool.length >= 2) {
-        const pairs: Array<[string, string]> = []
-        for (let i = 0; i < topPool.length; i++) {
-          for (let j = i + 1; j < topPool.length; j++) {
-            pairs.push([topPool[i], topPool[j]])
-          }
-        }
-        for (let i = pairs.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1))
-          ;[pairs[i], pairs[j]] = [pairs[j], pairs[i]]
-        }
-        for (const [a1, a2] of pairs.slice(0, 2)) {
-          queryItems.push({ query: `${a1} ${a2}`, label: `${a1}、${a2}` })
-        }
-      } else if (topPool.length === 1) {
-        queryItems.push({ query: `${topPool[0]} 精选`, label: topPool[0] })
-      }
-
-      const seenPlIds = new Set(fetched.map(f => f.plId))
-      const extraGroups = await mapLimit(queryItems, 2, async qi => ({
-        label: qi.label,
-        list: await searchCoOccurrencePlaylists(qi.query, profile.preferredSources, 6).catch(() => []),
-      }))
-      const dedupedExtra: Array<{ id: string, source: string, name: string, playCount: number, total: number, label: string }> = []
-      for (const grp of extraGroups) {
-        for (const pl of grp.list) {
-          const plId = `${pl.source}_${pl.id}`
-          if (seenPlIds.has(plId)) continue
-          if (isHardPlaylistNoiseTag(pl.name) || isSingleArtistDump(pl.name)) continue
-          if (pl.total > 0 && (pl.total < 15 || pl.total > 300)) continue
-          seenPlIds.add(plId)
-          dedupedExtra.push({ ...pl, label: grp.label })
-        }
-      }
-      const needExtra = Math.min(3, Math.max(2, 5 - fetched.length))
-      const extraPls = dedupedExtra
-        .sort((a, b) => {
-          const scoreOf = (x: typeof a) =>
-            (x.total >= 15 && x.total <= 250 ? 1.3 : 1.0) *
-            Math.log1p(Math.max(100, x.playCount)) *
-            Math.pow(0.45, effectiveNegWeight(recMem.negPlaylists, `${x.source}_${x.id}`, NEG_PLAYLIST_HALF_LIFE, now))
-          return scoreOf(b) - scoreOf(a)
-        })
-        .slice(0, needExtra)
-
-      const extraFetched = await mapLimit(extraPls, 2, async pl => {
-        const plId = `${pl.source}_${pl.id}`
-        const effNegPl = effectiveNegWeight(recMem.negPlaylists, plId, NEG_PLAYLIST_HALF_LIFE, now)
-        const negPlMult = effNegPl > 0 ? Math.pow(0.45, effNegPl) : 1.0
-        const tracks = pl.source === 'wy'
-          ? await fetchWyPlaylistTracks(pl.id, 100, pickPlaylistOffset(pl.total, 100)).catch(() => [])
-          : await songListDetail(pl.source, pl.id, 100).then(r => r.list).catch(() => [])
-        const overlapMult = tracks.length ? calcOverlapMult(tracks) : 1.0
-        return {
-          plId,
-          source: pl.source,
-          reason: pl.label ? `与你常听的 ${pl.label} 同歌单` : `常和《${seeds[0].song.name}》出现在同一歌单`,
-          anchorSeedKey: undefined,
-          weight: 0.9 * negPlMult * overlapMult,
-          trackCount: pl.total || tracks.length || 60,
-          bucketIds: matchBucketsFromText(pl.name),
-          tracks,
-        }
-      })
-      fetched.push(...extraFetched.filter(x => x.tracks.length > 0))
-    }
+    const seenPl = new Set(fetched.map(f => f.plId))
+    fetched.push(...(await pairPromise.catch(() => [])).filter(f => !seenPl.has(f.plId)))
     return fetched
   })()
 
   // 通道 3（~15%）：喜爱歌手冷门佳作（2~3 位喜爱歌手的干净代表作目录，宁缺毋滥限前 20 首）
   const ch3Promise = (async() => {
     const artistPool = profile.topArtists.slice(0, 14)
-    if (!artistPool.length) return []
+    if (!artistPool.length && !isSingleRadio) return []
     // 随机带权挑 2~3 位歌手，避免每次都只查第 1 名，并避开高负权歌手
     const pool = [...artistPool]
     const chosen: Array<[string, number]> = []
@@ -1957,6 +2038,8 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
       }
       chosen.push(pool.splice(idx, 1)[0])
     }
+    // 单曲电台：换成那首歌自己的歌手
+    if (isSingleRadio) chosen.splice(0, chosen.length, [mainSinger(opts.seeds![0]), 1])
     const maxA = Math.max(1e-6, ...chosen.map(c => c[1]))
     return mapLimit(chosen, 3, async([name, w]) => ({
       artistName: name,
@@ -1965,7 +2048,32 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     }))
   })()
 
-  // 通道 4（<=10%，最多 2 首）：优先非流行细分曲风(>=15%)，否则退化为主力年代桶(>=25%)或主力语种桶高重合精品歌单
+  // 通道 3b（~15%）：和常听歌手相近的歌手的代表作（跳过已经常听的歌手，那是通道 3 的事）
+  const chNearPromise = (async() => {
+    const top: Array<[string, number]> = isSingleRadio ? [[mainSinger(opts.seeds![0]), 1]] : profile.topArtists.slice(0, 16)
+    const familiar = new Set(top.map(a => cleanSingerName(a[0])))
+    const from = [...top].sort(() => Math.random() - 0.5).slice(0, 4)
+    const groups = await mapLimit(from, 4, async([name]) => ({ name, near: await similarSingers(name).catch(() => []) }))
+    const votes = new Map<string, { artistName: string, via: string, n: number }>()
+    for (const g of groups) {
+      for (const near of g.near) {
+        const cn = cleanSingerName(near)
+        if (familiar.has(cn) || profile.dislikedSingers.has(cn)) continue
+        if (effectiveNegWeight(recMem.negSingers, cn, NEG_SINGER_HALF_LIFE, now) >= 0.8) continue
+        const cur = votes.get(cn)
+        if (cur) cur.n++
+        else votes.set(cn, { artistName: near, via: g.name, n: 1 })
+      }
+    }
+    // 被多位常听歌手同时指向、或你本来就听过的歌手优先
+    const picked = [...votes.entries()]
+      .map(([cn, v]) => ({ ...v, s: v.n + (profile.knownArtists.has(cn) ? 0.6 : 0) + Math.random() * 0.9 }))
+      .sort((a, b) => b.s - a.s)
+      .slice(0, 4)
+    return mapLimit(picked, 4, async p => ({ ...p, tracks: await artistTopSongs(p.artistName, profile.preferredSources, 20).catch(() => []) }))
+  })()
+
+  // 通道 4（<=10%，最多 2 首）：画像里明确的非流行细分曲风(>=15%)；没有就不出，名额让给同歌单
   const ch4Promise = (async() => {
     const fp = await fingerprintPromise
     const ch4Protected = getProtectedCoreBuckets(fp.languageDist, fp.genreDist, fp.eraDist)
@@ -1982,85 +2090,26 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
     const qualifiedGenre = Object.entries(fp.genreDist)
       .filter(([id, share]) => id !== 'genre_pop' && share >= 0.15 && isAllowed(id))
       .sort((a, b) => b[1] - a[1])
-    let pickedBucketId: string | undefined = qualifiedGenre[0]?.[0]
-    let isBroadFallback = false
-
-    if (!pickedBucketId) {
-      const qualifiedEra = Object.entries(fp.eraDist)
-        .filter(([id, share]) => share >= 0.25 && isAllowed(id))
-        .sort((a, b) => b[1] - a[1])
-      pickedBucketId = qualifiedEra[0]?.[0]
-      if (pickedBucketId) isBroadFallback = true
-    }
-    if (!pickedBucketId) {
-      const qualifiedLang = Object.entries(fp.languageDist)
-        .filter(([id, share]) => share >= 0.25 && isAllowed(id))
-        .sort((a, b) => b[1] - a[1])
-      pickedBucketId = qualifiedLang[0]?.[0]
-      if (pickedBucketId) isBroadFallback = true
-    }
-
-    if (!pickedBucketId) {
-      return { bucket: null as TaxonomyBucket | null, tracks: [] as any[], isBroadFallback: false, highOverlap: false }
-    }
+    const pickedBucketId: string | undefined = isSingleRadio ? undefined : qualifiedGenre[0]?.[0]
+    if (!pickedBucketId) return { bucket: null as TaxonomyBucket | null, tracks: [] as any[] }
     const bucket = BUCKET_MAP.get(pickedBucketId)!
-
-    // 年代/语种兜底时，优先从网易云精品歌单里挑与用户曲库/歌手高重合（libHits>=1 || artistHits>=2）的歌单
-    if (isBroadFallback && bucket.wyTags.length) {
-      const hqLists = await wyHighQuality(bucket.wyTags[0], 15).catch(() => [])
-      const cleanHq = hqLists.filter(p =>
-        p.id && !isHardPlaylistNoiseTag(p.name) && !isSingleArtistDump(p.name) && p.trackCount >= 15 && p.trackCount <= 300,
-      )
-      if (cleanHq.length) {
-        const langMatchedHq = cleanHq.filter(p => {
-          const langs = [...p.tags.flatMap(matchBucketsFromTag), ...matchBucketsFromText(p.name)]
-            .filter(id => BUCKET_MAP.get(id)?.dim === 'language')
-          if (!langs.length) return true
-          return langs.some(id => (fp.languageDist[id] ?? 0) >= 0.05)
-        })
-        const shuffled = [...(langMatchedHq.length ? langMatchedHq : cleanHq)]
-        for (let i = shuffled.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1))
-          ;[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
-        }
-        const hqFetched = await mapLimit(shuffled.slice(0, 2), 2, async pl => {
-          const offset = pickPlaylistOffset(pl.trackCount, 80)
-          const tracks = await fetchWyPlaylistTracks(pl.id, 80, offset).catch(() => [])
-          return { tracks, overlap: measureOverlap(tracks) }
-        })
-        const matched = hqFetched.filter(x => x.tracks.length > 0 && (x.overlap.libHits >= 1 || x.overlap.artistHits >= 2))
-        if (matched.length) {
-          const dedup = new Map<string, any>()
-          for (const m of matched) {
-            for (const s of m.tracks) {
-              const k = nameKey(s)
-              if (!k || k.startsWith('|')) continue
-              const prev = dedup.get(k)
-              if (!prev || (Number(s._pop) || 0) > (Number(prev._pop) || 0)) dedup.set(k, s)
-            }
-          }
-          const sorted = [...dedup.values()].sort((a, b) => (Number(b._pop) || 0) - (Number(a._pop) || 0))
-          return { bucket, tracks: sorted, isBroadFallback: true, highOverlap: true }
-        }
-      }
-    }
 
     const pageHint = 1 + Math.floor(Math.random() * 3)
     const rawTracks = await fetchBucketCandidates(bucket, profile.preferredSources, pageHint).catch(() => [])
     const batchOverlap = measureOverlap(rawTracks)
-    const highOverlap = batchOverlap.libHits >= 1 || batchOverlap.artistHits >= 2
     // 若该批曲目与用户曲库及 topArtists 交集均为 0，仅保留极高热经典（>=85），否则宁可返回空把名额让给通道 1/2
     if (batchOverlap.libHits === 0 && batchOverlap.artistHits === 0) {
       const classics = rawTracks.filter(s => typeof s._pop === 'number' && s._pop >= 85)
-      return { bucket, tracks: classics, isBroadFallback, highOverlap: false }
+      return { bucket, tracks: classics }
     }
-    return { bucket, tracks: rawTracks, isBroadFallback, highOverlap }
+    return { bucket, tracks: rawTracks }
   })()
 
-  const [ch1Groups, ch2Playlists, ch3Artists, ch4Curated, negative, fingerprint] = await Promise.all([
+  const [ch1Groups, ch2Playlists, ch3Artists, chNearArtists, ch4Curated, negative, fingerprint] = await Promise.all([
     ch1Promise,
     ch2Promise,
     ch3Promise,
+    chNearPromise,
     ch4Promise,
     negPromise,
     fingerprintPromise,
@@ -2189,7 +2238,7 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
         posFactor = 1 / (1 + rank / 60)
         popFactor = 0.9
       }
-      const part = 0.42 * pl.weight * idf * 2.6 * posFactor * popFactor
+      const part = 0.42 * pl.weight * idf * 4 * posFactor * popFactor
       addCand(song, part, pl.reason, 'co', {
         isCoHit: true,
         playlistId: pl.plId,
@@ -2202,37 +2251,53 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
 
   // 注入通道 3：喜爱歌手冷门佳作（权重 ~0.15）
   for (const g of ch3Artists) {
-    const reason = `你喜欢的歌手 ${g.artistName} 的其他作品`
+    const reason = isSingleRadio ? `${g.artistName} 的其他作品` : `你喜欢的歌手 ${g.artistName} 的其他作品`
     g.tracks.forEach((song, rank) => {
-      const part = 0.22 * g.normW / (1 + rank / 10)
+      const part = 0.32 * Math.max(0.6, g.normW) / (1 + rank / 12)
       addCand(song, part, reason, 'artist', { platform: song.source })
     })
   }
 
-  // 注入通道 4：同口味细分曲风 / 高重合精品年代语种歌单保鲜（过滤低热与零亲和曲，宁缺毋滥）
+  // 注入通道 3b：相近歌手的代表作
+  for (const g of chNearArtists) {
+    const reason = isSingleRadio ? `${g.artistName} 和 ${g.via} 风格相近` : `你常听 ${g.via}，也许会喜欢 ${g.artistName}`
+    g.tracks.forEach((song, rank) => {
+      addCand(song, (g.n >= 2 ? 0.24 : 0.17) / (1 + rank / 12), reason, 'near', { platform: song.source })
+    })
+  }
+
+  // 注入通道 4：同口味细分曲风（过滤低热曲，宁缺毋滥）
   let ch4InjectedCount = 0
   if (ch4Curated.bucket && ch4Curated.tracks.length) {
     const reason = `符合你的「${ch4Curated.bucket.label}」口味`
     const hasSingerAff = (song: any) => singersOf(song.singer).some(n => (profile.artists.get(n) ?? 0) > 0.3)
-    const ch4List = ch4Curated.isBroadFallback
-      ? ch4Curated.tracks.filter(song => {
-          if (hasSingerAff(song)) return true
-          if (typeof song._pop === 'number' && song._pop > 0) return song._pop >= 65
-          return ch4Curated.highOverlap
-        })
-      : ch4Curated.tracks.filter(song => {
-          if (hasSingerAff(song)) return true
-          if (typeof song._pop === 'number' && song._pop > 0) return song._pop >= 45
-          return true
-        })
+    const ch4List = ch4Curated.tracks.filter(song => {
+      if (hasSingerAff(song)) return true
+      if (typeof song._pop === 'number' && song._pop > 0) return song._pop >= 45
+      return true
+    })
+    const knowsLang = Object.keys(fingerprint.languageDist).length > 0
     ch4List.forEach((song, rank) => {
       if (isHardExcluded(song, nameKey(song))) return
+      // 曲风对了语种也要对：不常听的语种留给探索模式
+      const lang = detectSongLanguage(song)
+      if (knowsLang && lang && (fingerprint.languageDist[lang] ?? 0) < 0.05 && !hasSingerAff(song)) return
       const pop = typeof song._pop === 'number' && Number.isFinite(song._pop) && song._pop > 0 ? song._pop : undefined
       const popMult = pop !== undefined ? (0.65 + 0.55 * (pop / 100)) : 0.9
       const part = 0.19 * popMult / (1 + rank / 40)
       addCand(song, part, reason, 'tag', { platform: song.source, extraBuckets: [ch4Curated.bucket!.id] })
       ch4InjectedCount++
     })
+  }
+
+  // 备选池垫底：这一批没召回到的才加进来
+  if (!isSingleRadio) {
+    for (const it of getReserve()) {
+      const key = nameKey(it.s)
+      if (cands.has(key) || softShownFallback.has(key)) continue
+      const effNegPl = it.p ? effectiveNegWeight(recMem.negPlaylists, it.p, NEG_PLAYLIST_HALF_LIFE, now) : 0
+      addCand(it.s, it.w * 0.8 * Math.pow(0.45, effNegPl), it.r, it.c, { playlistId: it.p, seedKey: it.k, platform: it.s.source })
+    }
   }
 
   // 最终打分（多路交叉共识 + 隐性翻唱过滤 + 低热降权 + 品味对齐 + 四层负向画像消费）
@@ -2303,6 +2368,11 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
       }
       if (c.bridgeIds.size >= 2) {
         c.score *= 1.30 + Math.min(0.30, (c.bridgeIds.size - 2) * 0.12)
+      }
+
+      // 只有一首种子、一个平台说「像」，又是没听过的歌手：平台常拿冷门歌凑数，降权（单曲电台本来就靠它，不降）
+      if (!isSingleRadio && c.channel === 'sim' && c.channels.size <= 1 && c.seedKeys.size <= 1 && c.platforms.size <= 1 && c.bridgeIds.size <= 1 && !highAff) {
+        c.score *= singersOf(c.song.singer).some(n => profile.knownArtists.has(cleanSingerName(n))) ? 0.8 : 0.45
       }
 
       // 3. 热度质量校准（单歌单单种子低热杂曲直接拦截，单通道单种子低热降权，高热度经典温和加分）
@@ -2391,26 +2461,33 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   const artistCounts = new Map<string, number>()
   const seedCounts = new Map<string, number>()
   const playlistCounts = new Map<string, number>()
-  const channelCounts: Record<CandidateAcc['channel'], number> = { sim: 0, co: 0, artist: 0, tag: 0 }
+  const channelCounts: Record<CandidateAcc['channel'], number> = { sim: 0, co: 0, artist: 0, near: 0, tag: 0 }
   const tagChanCap = ch4InjectedCount > 0 ? Math.min(2, Math.floor(newTarget * 0.10)) : 0
-  const simChanCap = Math.max(4, Math.ceil(newTarget * (tagChanCap === 0 ? 0.54 : 0.50)))
-  const coChanCap = Math.max(3, Math.ceil(newTarget * (tagChanCap === 0 ? 0.42 : 0.38)))
+  // 用真实听歌数据留出测试：同歌单命中率远高于单曲相似，所以同歌单占大头（单曲电台反过来，围着那首歌转）
+  const simChanCap = Math.max(2, Math.ceil(newTarget * (isSingleRadio ? 0.7 : 0.25)))
+  const coChanCap = Math.max(3, Math.ceil(newTarget * (isSingleRadio ? 0.4 : 0.5)))
   const artistChanCap = Math.max(2, Math.ceil(newTarget * 0.20))
+  const nearChanCap = Math.max(1, Math.round(newTarget * 0.15))
 
-  const fillFrom = (list: CandidateAcc[], perArtistLimit: number, perSeedLimit: number, enforceChannelCap: boolean) => {
+  const fillFrom = (list: CandidateAcc[], perArtistLimit: number, perSeedLimit: number, enforceChannelCap: boolean, simCap = Infinity) => {
     for (const c of list) {
       if (pickedNew.length >= newTarget) break
       const k = nameKey(c.song)
       if (pickedKeys.has(k)) continue
       const a = cleanSingerName(mainSinger(c.song))
       if (a && (artistCounts.get(a) ?? 0) >= perArtistLimit) continue
-      if (c.primarySeedKey && (seedCounts.get(c.primarySeedKey) ?? 0) >= perSeedLimit) continue
+      // 同歌单那一路按「每张歌单几首」限制（下面），种子只是牵线的；其余按种子限制
+      const seedLimit = c.channel === 'co' ? perSeedLimit + 1 : perSeedLimit
+      const isAnchor = isSingleRadio && c.primarySeedKey === anchorKey
+      if (c.primarySeedKey && !isAnchor && (seedCounts.get(c.primarySeedKey) ?? 0) >= seedLimit) continue
+      if (c.channel === 'sim' && channelCounts.sim >= simCap) continue
       // 通道 4 配额为硬上限（<=10% 且最多 2 首），所有轮次严格遵守
       if (c.channel === 'tag' && channelCounts.tag >= tagChanCap) continue
       if (enforceChannelCap) {
         if (c.channel === 'sim' && channelCounts.sim >= simChanCap) continue
         if (c.channel === 'co' && channelCounts.co >= coChanCap) continue
         if (c.channel === 'artist' && channelCounts.artist >= artistChanCap) continue
+        if (c.channel === 'near' && channelCounts.near >= nearChanCap) continue
         if (c.playlistId && (playlistCounts.get(c.playlistId) ?? 0) >= 3) continue
       }
       pickedKeys.add(k)
@@ -2425,11 +2502,30 @@ export const recommendStream = async(opts: StreamOptions = {}): Promise<StreamRe
   // 第一轮：优先未曝光新歌，每歌手最多 1 首 + 每种子最多 2 首 + 渠道均衡
   fillFrom(primarySorted, 1, 2, true)
   // 第二轮：放宽渠道上限，允许同歌手最多 2 首 + 每种子最多 3 首
+  if (pickedNew.length < newTarget) fillFrom(primarySorted, 2, 3, false, isSingleRadio ? Infinity : Math.ceil(newTarget * 0.4))
   if (pickedNew.length < newTarget) fillFrom(primarySorted, 2, 3, false)
   // 第三轮：仍不足时才回退到较早曝光过的候选（按曝光时间从早到晚，仍守单种子上限 3 首）
   if (pickedNew.length < newTarget && fallbackSorted.length) {
     fallbackSorted.sort((a, b) => (recentShown[nameKey(a.song)] ?? 0) - (recentShown[nameKey(b.song)] ?? 0))
     fillFrom(fallbackSorted, 2, 3, false)
+  }
+
+  if (!isSingleRadio) {
+    const keep = new Map<string, ReserveItem>()
+    for (const c of primarySorted) {
+      if (keep.size >= 60) break
+      const k = nameKey(c.song)
+      if (pickedKeys.has(k) || keep.has(k) || (c.channel !== 'co' && c.channel !== 'artist' && c.channel !== 'near')) continue
+      keep.set(k, { s: stripSongMeta(c.song), c: c.channel, r: c.reason, w: Number(c.bestPart.toFixed(4)), t: now, p: c.playlistId, k: c.primarySeedKey })
+    }
+    for (const it of getReserve()) {
+      if (keep.size >= RESERVE_CAP) break
+      const k = nameKey(it.s)
+      // 还在池里的老条目保留最初的入池时间，过期自然淘汰
+      if (keep.has(k)) keep.get(k)!.t = it.t
+      else if (!pickedKeys.has(k)) keep.set(k, it)
+    }
+    save('recReserve', [...keep.values()])
   }
 
   // 最终按歌手间距整理新歌顺序，附带隐式血统元数据（剥离 _pop）
@@ -2866,7 +2962,7 @@ const getSyncDistributions = (profile?: UserProfile): {
   eraDist: Record<string, number>
 } => {
   const cached = tasteMemCache ?? load<TasteFingerprint | null>('recTaste', null)
-  if (cached && cached.sig?.startsWith('v2_') && Object.keys(cached.languageDist ?? {}).length > 0) {
+  if (cached && cached.sig?.startsWith(TASTE_VER) && Object.keys(cached.languageDist ?? {}).length > 0) {
     return {
       langDist: cached.languageDist ?? {},
       genreDist: cached.genreDist ?? {},
@@ -2879,7 +2975,7 @@ const getSyncDistributions = (profile?: UserProfile): {
   return {
     langDist: normalizeDist(local.langRaw),
     genreDist: Object.keys(localGenre).length ? localGenre : (cached?.genreDist ?? {}),
-    eraDist: Object.keys(localEra).length ? localEra : (cached?.eraDist ?? {}),
+    eraDist: localEra,
   }
 }
 

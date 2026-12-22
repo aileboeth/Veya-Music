@@ -194,10 +194,9 @@ const sessionExcludes = (includeTail = true): string[] => {
 
 const goodSeedsForMode = (mode: RecMode): Song[] | undefined => {
   if (mode != 'recommend') return undefined
+  // 相似电台自始至终围着那首歌转（只给一首种子，引擎才会按单曲电台处理）
+  if (radioAnchorSeed) return [radioAnchorSeed]
   const seeds = completedInSession.slice(-5)
-  if (radioAnchorSeed && !seeds.some(s => s.id == radioAnchorSeed!.id)) {
-    seeds.unshift(radioAnchorSeed)
-  }
   return seeds.length ? seeds : undefined
 }
 
@@ -301,21 +300,47 @@ const sendLinesToNative = () => {
 }
 
 // ---------------- 听歌记录 ----------------
-const settleStats = (manualSkip: boolean, ended = false) => {
+/** 结算当前这首的听歌记录；返回 true 表示这次算「没听完就切掉」 */
+const settleStats = (manualSkip: boolean, ended = false): boolean => {
   const song = player.song
-  if (!song || !started) return
+  if (!song || !started) return false
+  let skipped = false
   flushWallListened()
   const dur = player.duration || parseInterval(song.interval) || 240
   const eff = getEffectiveListened()
   const from = player.source?.type
   if (ended || eff >= dur * 0.8) {
     void api('stats.record', song, { type: 'done', from, auto: ended && player.radio })
+    for (const o of originsOf(song)) originSkips.delete(o)
     // 防止挂机自动播完的陌生歌进入种子池滚雪球：仅已在「我喜欢」里的歌自动入会话正向种子
     if (isLoved(song)) pushCompleted(song)
   } else if (manualSkip && eff < dur * 0.6) {
     void api('stats.record', song, { type: 'skip', from, partial: eff >= 15 })
+    skipped = true
   }
   started = false
+  return skipped
+}
+
+/** 本次随心听里，各个推荐来源（同一张歌单 / 同一首种子歌）被连着切掉几首；听完一首就清零 */
+const originSkips = new Map<string, number>()
+const originsOf = (song: Song): string[] => {
+  if (song._revisit || song._comfort) return []
+  return [song._playlistId ? `p:${song._playlistId}` : '', song._seedKey ? `s:${song._seedKey}` : ''].filter(Boolean)
+}
+/** 同一来源切掉两首：说明这一路跑偏了，把队列里还没放的同来源歌曲一起撤掉（不够了会自动补新的） */
+const pruneSkippedOrigin = (song: Song | null) => {
+  if (!song || !player.radio || player.radioMode != 'recommend') return
+  const bad = new Set<string>()
+  for (const o of originsOf(song)) {
+    const n = (originSkips.get(o) ?? 0) + 1
+    originSkips.set(o, n)
+    if (n >= 2) bad.add(o)
+  }
+  if (!bad.size) return
+  for (let i = player.queue.length - 1; i > player.index; i--) {
+    if (originsOf(player.queue[i]).some(o => bad.has(o))) player.queue.splice(i, 1)
+  }
 }
 
 // ---------------- 加载与播放 ----------------
@@ -869,6 +894,7 @@ export const playList = (songs: Song[], index = 0, source: QueueSource | null = 
   player.radio = source?.type == 'radio'
   player.radioMode = player.radio ? (radioMode ?? (isRecMode(settings.recMode) ? settings.recMode : 'recommend')) : null
   if (!player.radio) radioAnchorSeed = null
+  originSkips.clear()
   shuffleHistory.length = 0
   failCount = 0
   playIndex(Math.max(0, Math.min(index, songs.length - 1)), autoplay, startAt)
@@ -1092,9 +1118,9 @@ const extendQueue = async(): Promise<boolean> => {
 }
 
 export const next = async(auto = false, afterFail = false) => {
+  if (!player.queue.length) return
+  if (!auto && settleStats(true)) pruneSkippedOrigin(player.song)
   const len = player.queue.length
-  if (!len) return
-  if (!auto) settleStats(true)
   if (auto && !afterFail && settings.playMode == 'single') return playIndex(player.index)
 
   // 非电台且处于随机模式才随机跳；电台流本身已由引擎做好排序与歌手打散，按顺序前进并无限续播
@@ -1160,7 +1186,7 @@ export async function startSmartRadio(mode?: RecMode): Promise<void> {
   const label = labelFor(target)
   if (target != 'comfort') toast(`正在开启${label}…`)
   try {
-    const res = await api<RecStreamResult>('rec.stream', target, { count: 20 })
+    const res = await api<RecStreamResult>('rec.stream', target, { count: 20, excludeIds: [...sessionSeenIds] })
     if (req != radioReq || tk != token || qv != queueVer) return
     if (!res?.songs?.length) {
       toast(res?.emptyReason || '暂无可推荐的歌曲')
@@ -1640,6 +1666,7 @@ const saveQueue = () => {
       source: player.source,
       radio: player.radio,
       radioMode: player.radioMode,
+      anchor: player.radio ? radioAnchorSeed : null,
     }).catch(() => {})
   }, 1200)
 }
@@ -1656,6 +1683,7 @@ export const initPlayer = async() => {
     player.radioMode = player.radio
       ? (isRecMode(saved.radioMode) ? saved.radioMode : (isRecMode(settings.recMode) ? settings.recMode : 'recommend'))
       : null
+    radioAnchorSeed = player.radio && saved.anchor?.id ? markRaw(saved.anchor) : null
     const idx = Math.max(0, Math.min(saved.index ?? 0, player.queue.length - 1))
     player.index = idx
     const song = player.queue[idx]

@@ -9,14 +9,36 @@ export default {
   total: 0,
   page: 0,
   allPage: 1,
+  /** 新版搜索接口被限流（406 操作频繁）后，这个时间之前直接走 cloudsearch */
+  pageApiBlockedUntil: 0,
+  cloudSearch(str, page, limit) {
+    return eapiRequest('/api/cloudsearch/pc', {
+      s: str,
+      type: 1, // 1: 单曲, 10: 专辑, 100: 歌手, 1000: 歌单, 1002: 用户, 1004: MV, 1006: 歌词, 1009: 电台, 1014: 视频
+      limit,
+      total: page == 1,
+      offset: limit * (page - 1),
+    }).promise.then(({ body }) => {
+      if (!body || body.code !== 200 || !body.result) return body
+      // 整理成和新版接口一样的结构，后面共用同一套解析
+      return {
+        code: 200,
+        data: {
+          resources: (body.result.songs || []).filter(s => s && s.privilege).map(s => ({ baseInfo: { simpleSongData: s } })),
+          totalCount: body.result.songCount || 0,
+        },
+      }
+    })
+  },
   musicSearch(str, page, limit) {
-    // const searchRequest = eapiRequest('/api/cloudsearch/pc', {
-    //   s: str,
-    //   type: 1, // 1: 单曲, 10: 专辑, 100: 歌手, 1000: 歌单, 1002: 用户, 1004: MV, 1006: 歌词, 1009: 电台, 1014: 视频
-    //   limit,
-    //   total: page == 1,
-    //   offset: limit * (page - 1),
-    // })
+    if (Date.now() < this.pageApiBlockedUntil) return this.cloudSearch(str, page, limit)
+    return this.pageSearch(str, page, limit).catch(() => null).then(body => {
+      if (body && body.code === 200) return body
+      if (body && body.code === 406) this.pageApiBlockedUntil = Date.now() + 30 * 60_000
+      return this.cloudSearch(str, page, limit)
+    })
+  },
+  pageSearch(str, page, limit) {
     const searchRequest = eapiRequest('/api/search/song/list/page', {
       keyword: str,
       needCorrect: '1',
